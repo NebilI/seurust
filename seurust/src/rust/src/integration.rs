@@ -1,5 +1,5 @@
-use crate::sparse::{doubles_uninit, CscSlots, CscView};
-use crate::utils::{map_indexed, sort_indexes, use_parallel};
+use crate::sparse::{build_dgcmatrix, doubles_uninit, CscSlots, CscView};
+use crate::utils::{map_indexed, use_parallel};
 use extendr_api::prelude::*;
 use rayon::prelude::*;
 
@@ -434,11 +434,11 @@ pub fn find_weights_impl(
     )
 }
 
-pub fn integrate_data_impl(
+fn integrate_data_parts(
     integration_matrix: CscView<'_>,
     weights: CscView<'_>,
     expression_cells2: CscView<'_>,
-) -> CscSlots {
+) -> (usize, usize, Vec<(Vec<i32>, Vec<f64>, Vec<i32>)>) {
     // expression - t(weights) %*% integration_matrix
     // weights is anchors x genes (CSC), integration_matrix is anchors x cells,
     // expression is genes x cells.
@@ -489,10 +489,11 @@ pub fn integrate_data_impl(
         .map(|thread| {
             let cell0 = thread * chunk;
             let cell1 = (cell0 + chunk).min(n_cells);
+            let n_local_cells = cell1.saturating_sub(cell0);
             let mut acc = vec![0.0f64; n_genes];
-            let mut col_i = Vec::new();
-            let mut col_x = Vec::new();
-            let mut col_n = Vec::with_capacity(cell1.saturating_sub(cell0));
+            let mut col_i: Vec<i32> = Vec::with_capacity(n_local_cells * n_genes / 2);
+            let mut col_x: Vec<f64> = Vec::with_capacity(n_local_cells * n_genes / 2);
+            let mut col_n = Vec::with_capacity(n_local_cells);
             let acc_ptr = acc.as_mut_ptr();
             let gene_ptr = gene_of.as_ptr();
             let weight_ptr = weight_of.as_ptr();
@@ -504,6 +505,11 @@ pub fn integrate_data_impl(
                 let before = col_x.len();
                 let im_start = im_p[cell] as usize;
                 let im_end = im_p[cell + 1] as usize;
+                col_i.reserve(n_genes);
+                col_x.reserve(n_genes);
+                let mut out_len = col_i.len();
+                let ci_ptr = col_i.as_mut_ptr();
+                let cx_ptr = col_x.as_mut_ptr();
                 unsafe {
                     for idx in im_start..im_end {
                         let anchor = *im_i_ptr.add(idx) as usize;
@@ -528,17 +534,78 @@ pub fn integrate_data_impl(
                         let value = expr_val - *slot;
                         *slot = 0.0;
                         if value != 0.0 {
-                            col_i.push(gene as i32);
-                            col_x.push(value);
+                            *ci_ptr.add(out_len) = gene as i32;
+                            *cx_ptr.add(out_len) = value;
+                            out_len += 1;
                         }
                     }
+                    col_i.set_len(out_len);
+                    col_x.set_len(out_len);
                 }
-                col_n.push((col_x.len() - before) as i32);
+                col_n.push((out_len - before) as i32);
             }
             (col_i, col_x, col_n)
         })
         .collect();
+    (n_genes, n_cells, parts)
+}
 
+pub fn integrate_data_r_impl(
+    integration_matrix: CscView<'_>,
+    weights: CscView<'_>,
+    expression_cells2: CscView<'_>,
+) -> extendr_api::Result<Robj> {
+    let (n_genes, n_cells, parts) =
+        integrate_data_parts(integration_matrix, weights, expression_cells2);
+    let mut offsets = Vec::with_capacity(parts.len() + 1);
+    let mut nnz = 0usize;
+    offsets.push(0usize);
+    for (_, x, _) in &parts {
+        nnz += x.len();
+        offsets.push(nnz);
+    }
+    build_dgcmatrix(n_genes as i32, n_cells as i32, nnz, |x_out, i_out, p_out| {
+        let mut col_idx = 0usize;
+        for (pi, (_, _, col_n)) in parts.iter().enumerate() {
+            let mut cur = offsets[pi] as i32;
+            for &n in col_n {
+                p_out[col_idx] = cur;
+                cur += n;
+                col_idx += 1;
+            }
+        }
+        p_out[n_cells] = nnz as i32;
+        let i_addr = i_out.as_mut_ptr() as usize;
+        let x_addr = x_out.as_mut_ptr() as usize;
+        parts.par_iter().enumerate().for_each(|(pi, (ci, cx, _))| {
+            let len = ci.len();
+            if len > 0 {
+                let off = offsets[pi];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        ci.as_ptr(),
+                        (i_addr as *mut i32).add(off),
+                        len,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        cx.as_ptr(),
+                        (x_addr as *mut f64).add(off),
+                        len,
+                    );
+                }
+            }
+        });
+    })
+}
+
+#[cfg(test)]
+pub fn integrate_data_impl(
+    integration_matrix: CscView<'_>,
+    weights: CscView<'_>,
+    expression_cells2: CscView<'_>,
+) -> CscSlots {
+    let (n_genes, n_cells, parts) =
+        integrate_data_parts(integration_matrix, weights, expression_cells2);
     let nnz: usize = parts.iter().map(|(_, x, _)| x.len()).sum();
     let mut x = Vec::with_capacity(nnz);
     let mut i = Vec::with_capacity(nnz);
@@ -562,7 +629,7 @@ pub fn integrate_data_impl(
 }
 
 pub fn score_helper_impl(
-    snn: CscSlots,
+    snn: CscView<'_>,
     query_pca: &RMatrix<f64>,
     query_dists: &RMatrix<f64>,
     corrected_nns: &RMatrix<f64>,
@@ -570,7 +637,6 @@ pub fn score_helper_impl(
     subtract_first_nn: bool,
     _display_progress: bool,
 ) -> Doubles {
-    let cs = snn.to_cs_mat();
     let pca_data = query_pca
         .as_robj()
         .as_real_slice()
@@ -588,77 +654,95 @@ pub fn score_helper_impl(
     let qd_ncols = query_dists.ncols();
     let cn_nrows = corrected_nns.nrows();
     let cn_ncols = corrected_nns.ncols();
+    let ncols = snn.ncols as usize;
 
-    let snn_columns: Vec<(Vec<usize>, Vec<f64>)> = cs
-        .outer_iterator()
-        .map(|col_vec| {
-            let mut nonzero_idx = Vec::new();
-            let mut nonzero = Vec::new();
-            for (row, &val) in col_vec.iter() {
-                nonzero_idx.push(row);
-                nonzero.push(val);
-            }
-            (nonzero_idx, nonzero)
-        })
-        .collect();
+    let mut out = crate::sparse::doubles_uninit(ncols);
+    if ncols == 0 {
+        return out;
+    }
+    let out_slice = out
+        .as_robj_mut()
+        .as_real_slice_mut()
+        .expect("numeric output");
 
-    let scores: Vec<f64> = snn_columns
-        .par_iter()
+    let chunk_size = (ncols / (rayon::current_num_threads() * 4).max(1)).max(16);
+    out_slice
+        .par_chunks_mut(chunk_size)
         .enumerate()
-        .map(|(i, (nonzero_idx, nonzero))| {
-            let order = sort_indexes(&nonzero);
-            let mut k_snn_i = k_snn as usize;
-            if k_snn_i > order.len() {
-                k_snn_i = order.len();
-            }
+        .for_each(|(chunk_idx, out_chunk)| {
+            let col_start = chunk_idx * chunk_size;
+            let mut order: Vec<usize> = Vec::new();
+            let mut bw_dists: Vec<f64> = Vec::new();
 
-            let mut bw_dists = Vec::new();
-            for &ord in &order {
-                let cell = nonzero_idx[ord];
-                if bw_dists.len() < k_snn_i || nonzero[ord] == nonzero[order[k_snn_i - 1]] {
-                    bw_dists.push(col_distance_column_major(pca_data, pca_nrows, cell, i));
-                } else {
-                    break;
+            for (offset, dst) in out_chunk.iter_mut().enumerate() {
+                let i = col_start + offset;
+                let start = snn.p[i] as usize;
+                let end = snn.p[i + 1] as usize;
+                let nonzero = &snn.x[start..end];
+                let nonzero_idx = &snn.i[start..end];
+                let len = nonzero.len();
+
+                order.clear();
+                order.extend(0..len);
+                order.sort_by(|&a, &b| {
+                    nonzero[a]
+                        .partial_cmp(&nonzero[b])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+
+                let k_snn_i = (k_snn as usize).min(len);
+                bw_dists.clear();
+                if k_snn_i > 0 {
+                    let threshold = nonzero[order[k_snn_i - 1]];
+                    for &ord in &order {
+                        if bw_dists.len() < k_snn_i || nonzero[ord] == threshold {
+                            let cell = nonzero_idx[ord] as usize;
+                            bw_dists.push(col_distance_column_major(pca_data, pca_nrows, cell, i));
+                        } else {
+                            break;
+                        }
+                    }
                 }
+
+                let bw = if bw_dists.len() > k_snn_i {
+                    bw_dists.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+                    bw_dists[..k_snn_i].iter().sum::<f64>() / k_snn_i as f64
+                } else if bw_dists.is_empty() {
+                    0.0
+                } else {
+                    bw_dists.iter().sum::<f64>() / bw_dists.len() as f64
+                };
+
+                let first_neighbor_dist = if subtract_first_nn {
+                    matrix_value(qd_data, qd_nrows, i, 1)
+                } else {
+                    0.0
+                };
+                let bw = bw - first_neighbor_dist;
+                let neg_inv_bw = -1.0 / bw;
+
+                let mut q_tps = 0.0;
+                for j in 0..qd_ncols {
+                    q_tps +=
+                        ((matrix_value(qd_data, qd_nrows, i, j) - first_neighbor_dist) * neg_inv_bw)
+                            .exp();
+                }
+                q_tps /= qd_ncols as f64;
+
+                let mut c_tps = 0.0;
+                for j in 0..cn_ncols {
+                    let nn_cell = matrix_value(cn_data, cn_nrows, i, j) as usize - 1;
+                    let dist = col_distance_column_major(pca_data, pca_nrows, i, nn_cell)
+                        - first_neighbor_dist;
+                    c_tps += (dist * neg_inv_bw).exp();
+                }
+                c_tps /= cn_ncols as f64;
+
+                *dst = c_tps / q_tps;
             }
+        });
 
-            let bw = if bw_dists.len() > k_snn_i {
-                bw_dists.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-                bw_dists[..k_snn_i].iter().sum::<f64>() / k_snn_i as f64
-            } else if bw_dists.is_empty() {
-                0.0
-            } else {
-                bw_dists.iter().sum::<f64>() / bw_dists.len() as f64
-            };
-
-            let first_neighbor_dist = if subtract_first_nn {
-                matrix_value(qd_data, qd_nrows, i, 1)
-            } else {
-                0.0
-            };
-            let bw = bw - first_neighbor_dist;
-
-            let mut q_tps = 0.0;
-            for j in 0..qd_ncols {
-                q_tps +=
-                    (-(matrix_value(qd_data, qd_nrows, i, j) - first_neighbor_dist) / bw).exp();
-            }
-            q_tps /= qd_ncols as f64;
-
-            let mut c_tps = 0.0;
-            for j in 0..cn_ncols {
-                let nn_cell = matrix_value(cn_data, cn_nrows, i, j) as usize - 1;
-                let dist = col_distance_column_major(pca_data, pca_nrows, i, nn_cell)
-                    - first_neighbor_dist;
-                c_tps += (-dist / bw).exp();
-            }
-            c_tps /= cn_ncols as f64;
-
-            c_tps / q_tps
-        })
-        .collect();
-
-    Doubles::from_values(scores)
+    out
 }
 
 #[cfg(test)]

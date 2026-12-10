@@ -23,6 +23,13 @@ impl Clustering {
         }
     }
 
+    pub fn reset_singletons(&mut self, n_nodes: usize) {
+        self.n_nodes = n_nodes as i32;
+        self.n_clusters = n_nodes as i32;
+        self.cluster.clear();
+        self.cluster.extend(0..n_nodes as i32);
+    }
+
     pub fn n_nodes(&self) -> i32 {
         self.n_nodes
     }
@@ -49,6 +56,43 @@ impl Clustering {
             nodes_per_cluster[self.cluster[i as usize] as usize].push(i);
         }
         nodes_per_cluster
+    }
+
+    pub fn fill_nodes_per_cluster_flat(&self, offsets: &mut Vec<usize>, nodes: &mut Vec<i32>) {
+        let nc = self.n_clusters as usize;
+        let nn = self.n_nodes as usize;
+        offsets.clear();
+        offsets.resize(nc + 1, 0);
+        for &clust in &self.cluster[..nn] {
+            unsafe { *offsets.get_unchecked_mut(clust as usize + 1) += 1 };
+        }
+        for c in 0..nc {
+            offsets[c + 1] += offsets[c];
+        }
+        nodes.resize(nn, 0);
+        for i in 0..nn {
+            let c = unsafe { *self.cluster.get_unchecked(i) } as usize;
+            let pos = unsafe {
+                let p = offsets.get_unchecked_mut(c);
+                let cur = *p;
+                *p = cur + 1;
+                cur
+            };
+            unsafe { *nodes.get_unchecked_mut(pos) = i as i32 };
+        }
+        for c in (1..=nc).rev() {
+            offsets[c] = offsets[c - 1];
+        }
+        offsets[0] = 0;
+    }
+
+    /// CSR-style flat representation of nodes grouped by cluster:
+    /// cluster `c` owns `nodes[offsets[c]..offsets[c + 1]]`.
+    pub fn get_nodes_per_cluster_flat(&self) -> (Vec<usize>, Vec<i32>) {
+        let mut offsets = Vec::new();
+        let mut nodes = Vec::new();
+        self.fill_nodes_per_cluster_flat(&mut offsets, &mut nodes);
+        (offsets, nodes)
     }
 
     pub fn set_cluster(&mut self, node: i32, cluster: i32) {

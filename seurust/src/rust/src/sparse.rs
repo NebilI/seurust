@@ -39,9 +39,9 @@ pub fn build_dgcmatrix(
     fill: impl FnOnce(&mut [f64], &mut [i32], &mut [i32]),
 ) -> extendr_api::Result<Robj> {
     let dim = Integers::from_values(vec![nrows, ncols]);
-    let mut x_out = Doubles::new(nnz);
-    let mut i_out = Integers::new(nnz);
-    let mut p_out = Integers::new(ncols as usize + 1);
+    let mut x_out = doubles_uninit(nnz);
+    let mut i_out = integers_uninit(nnz);
+    let mut p_out = integers_uninit(ncols as usize + 1);
     {
         let p = p_out
             .as_robj_mut()

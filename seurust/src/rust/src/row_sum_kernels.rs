@@ -14,7 +14,23 @@
 use rayon::prelude::*;
 
 /// Fewest stored entries a piece must hold before a second thread is worth it.
-pub const MIN_NNZ_PER_CHUNK: usize = 100_000;
+pub const MIN_NNZ_PER_CHUNK: usize = 45_000;
+
+/// Scatter-add `x` into `out[i]` using 4-way unrolling.
+#[inline]
+fn scatter_add_into(x: &[f64], i: &[i32], acc: &mut [f64]) {
+    let mut i_chunks = i.chunks_exact(4);
+    let mut x_chunks = x.chunks_exact(4);
+    for (ic, xc) in i_chunks.by_ref().zip(x_chunks.by_ref()) {
+        acc[ic[0] as usize] += xc[0];
+        acc[ic[1] as usize] += xc[1];
+        acc[ic[2] as usize] += xc[2];
+        acc[ic[3] as usize] += xc[3];
+    }
+    for (&row, &val) in i_chunks.remainder().iter().zip(x_chunks.remainder()) {
+        acc[row as usize] += val;
+    }
+}
 
 /// Scatter-add `x` into `out[i]`, then optionally divide every row by `divisor`.
 ///
@@ -22,9 +38,8 @@ pub const MIN_NNZ_PER_CHUNK: usize = 100_000;
 /// out-of-range index in `i` panics (extendr turns that into an R error).
 pub fn row_sums_serial(x: &[f64], i: &[i32], out: &mut [f64], divisor: Option<f64>) {
     out.fill(0.0);
-    for (&row, &val) in i.iter().zip(x) {
-        out[row as usize] += val;
-    }
+    let nnz = x.len().min(i.len());
+    scatter_add_into(&x[..nnz], &i[..nnz], out);
     if let Some(d) = divisor {
         for v in out.iter_mut() {
             *v /= d;
@@ -53,22 +68,21 @@ pub fn row_sums_parallel(
     let n_rows = out.len();
     let edge = |k: usize| nnz * k / n_chunks;
 
-    // Phase 1: every chunk scatters its own range of entries.
-    let mut extra: Vec<Vec<f64>> = (1..n_chunks).map(|_| vec![0.0; n_rows]).collect();
-    out.fill(0.0);
+    // Phase 1: allocate, zero, and scatter each chunk in parallel.
+    let mut extra: Vec<Vec<f64>> = (1..n_chunks).map(|_| Vec::new()).collect();
     rayon::scope(|s| {
         let (first, rest) = (&mut *out, &mut extra);
         s.spawn(move |_| {
-            for k in edge(0)..edge(1) {
-                first[i[k] as usize] += x[k];
-            }
+            first.fill(0.0);
+            let (lo, hi) = (edge(0), edge(1));
+            scatter_add_into(&x[lo..hi], &i[lo..hi], first);
         });
-        for (c, acc) in rest.iter_mut().enumerate() {
+        for (c, slot) in rest.iter_mut().enumerate() {
             let (lo, hi) = (edge(c + 1), edge(c + 2));
             s.spawn(move |_| {
-                for k in lo..hi {
-                    acc[i[k] as usize] += x[k];
-                }
+                let mut acc = vec![0.0; n_rows];
+                scatter_add_into(&x[lo..hi], &i[lo..hi], &mut acc);
+                *slot = acc;
             });
         }
     });
@@ -223,10 +237,27 @@ mod tests {
     }
 
     #[test]
+    fn parallel_mean_is_within_tolerance_on_fractional_data() {
+        let (x, i) = input(3000, 250_000, false);
+        let want = reference(&x, &i, 3000, Some(1500.0));
+        for chunks in 1..=8 {
+            let mut got = vec![f64::NAN; 3000];
+            row_sums_parallel(&x, &i, &mut got, Some(1500.0), chunks);
+            for (g, w) in got.iter().zip(&want) {
+                let err = (g - w).abs();
+                assert!(
+                    err <= 1e-12 * w.abs().max(1.0),
+                    "chunks={chunks}: {g} vs {w} (err={err:.3e})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn chunk_count_respects_threads_and_minimum_size() {
         assert_eq!(chunk_count(10, 8), 1);
         assert_eq!(chunk_count(360_000, 3), 3);
-        assert_eq!(chunk_count(360_000, 8), 3);
+        assert_eq!(chunk_count(360_000, 8), 8);
         assert_eq!(chunk_count(5_000_000, 4), 4);
     }
 

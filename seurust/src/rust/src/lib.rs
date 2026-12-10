@@ -19,25 +19,27 @@ use data_manipulation::{
     fast_cov_impl, fast_cov_mats_impl, fast_dense_row_scale_impl, fast_exp_mean_impl,
     fast_log_vmr_impl, fast_rbind_impl, fast_sparse_row_scale_impl,
     fast_sparse_row_scale_with_known_stats_impl, graph_to_neighbor_helper_impl, log_norm_impl,
-    replace_cols_impl, row_merge_matrices_impl, row_var_impl, run_umi_sampling_impl,
-    run_umi_sampling_per_cell_impl, sparse_row_mean_var_legacy_impl, sparse_row_var2_impl,
+    replace_cols_impl, row_merge_matrices_impl, row_var_impl, run_umi_sampling_into,
+    run_umi_sampling_per_cell_into, sparse_row_mean_var_legacy_impl, sparse_row_var2_impl,
     sparse_row_var_impl, sparse_row_var_std_impl, sparse_row_var_std_legacy_rows_impl,
     standardize_impl,
 };
 use fast_nn_dist::fast_dist_impl;
 use integration::{
     cca_crossprod_multiply_impl, count_anchor_shared_neighbors_impl, find_weights_impl,
-    integrate_data_impl, score_helper_impl,
+    integrate_data_r_impl, score_helper_impl,
 };
 use markers::find_all_markers_sparse_fold_change_stats_impl;
 use modularity::{run_modularity_clustering_impl, run_modularity_clustering_multi_impl};
 use pca::eigen_gram_pca_impl;
 use sct::{sct_pearson_residual_matrix_impl, sct_residual_stats_and_corrected_impl};
 use snn::{
-    compute_snn_to_r_impl, direct_snn_to_file_impl, snn_smallest_nonzero_dist_impl,
+    compute_snn_to_r_impl, direct_snn_to_file_to_r_impl, snn_smallest_nonzero_dist_impl,
     write_edge_file_impl,
 };
-use sparse::{doubles_uninit, vec_from_doubles, vec_from_integers, CscSlots, CscView, CsrView};
+use sparse::{
+    dgcmatrix_from_buffers, doubles_uninit, vec_from_doubles, vec_from_integers, CscView, CsrView,
+};
 use stats::{row_mean_dgcmatrix_impl, row_sum_dgcmatrix_impl, row_var_dgcmatrix_impl};
 
 #[extendr]
@@ -159,9 +161,9 @@ fn sparse_row_var_std(
     display_progress: bool,
 ) -> Doubles {
     let view = CscView::from_slots(&x, &i, &p, nrows, ncols);
-    let mu_vec = vec_from_doubles(&mu);
-    let sd_vec = vec_from_doubles(&sd);
-    sparse_row_var_std_impl(view, &mu_vec, &sd_vec, vmax, display_progress)
+    let mu_s = mu.as_robj().as_real_slice().expect("numeric mu");
+    let sd_s = sd.as_robj().as_real_slice().expect("numeric sd");
+    sparse_row_var_std_impl(view, mu_s, sd_s, vmax, display_progress)
 }
 
 #[extendr]
@@ -224,12 +226,12 @@ fn fast_sparse_row_scale_with_known_stats(
     display_progress: bool,
 ) -> RMatrix<f64> {
     let view = CscView::from_slots(&x, &i, &p, nrows, ncols);
-    let mu_vec = vec_from_doubles(&mu);
-    let sigma_vec = vec_from_doubles(&sigma);
+    let mu_s = mu.as_robj().as_real_slice().expect("numeric mu");
+    let sigma_s = sigma.as_robj().as_real_slice().expect("numeric sigma");
     fast_sparse_row_scale_with_known_stats_impl(
         view,
-        &mu_vec,
-        &sigma_vec,
+        mu_s,
+        sigma_s,
         scale,
         center,
         scale_max,
@@ -247,9 +249,22 @@ fn run_umi_sampling(
     sample_val: i32,
     upsample: bool,
     _display_progress: bool,
-) -> List {
-    let mat = CscSlots::from_r(x, i, p, nrows, ncols);
-    run_umi_sampling_impl(mat, sample_val, upsample).to_r_list()
+) -> extendr_api::Result<Robj> {
+    let mut x_out = {
+        let view = CscView::from_slots(&x, &i, &p, nrows, ncols);
+        let mut x_out = doubles_uninit(view.x.len());
+        if !view.x.is_empty() {
+            let dst = x_out
+                .as_robj_mut()
+                .as_real_slice_mut()
+                .expect("numeric output");
+            run_umi_sampling_into(view, dst, sample_val, upsample);
+        }
+        x_out
+    };
+    let _ = &mut x_out;
+    let dim = Integers::from_values(vec![nrows, ncols]);
+    dgcmatrix_from_buffers(x_out, i, p, dim)
 }
 
 #[extendr(use_rng = true)]
@@ -262,10 +277,25 @@ fn run_umi_sampling_per_cell(
     sample_val: Doubles,
     upsample: bool,
     _display_progress: bool,
-) -> List {
-    let mat = CscSlots::from_r(x, i, p, nrows, ncols);
-    let sample_vec = vec_from_doubles(&sample_val);
-    run_umi_sampling_per_cell_impl(mat, &sample_vec, upsample).to_r_list()
+) -> extendr_api::Result<Robj> {
+    let x_out = {
+        let view = CscView::from_slots(&x, &i, &p, nrows, ncols);
+        let sample_s = sample_val
+            .as_robj()
+            .as_real_slice()
+            .expect("numeric sample_val");
+        let mut x_out = doubles_uninit(view.x.len());
+        if !view.x.is_empty() {
+            let dst = x_out
+                .as_robj_mut()
+                .as_real_slice_mut()
+                .expect("numeric output");
+            run_umi_sampling_per_cell_into(view, dst, sample_s, upsample);
+        }
+        x_out
+    };
+    let dim = Integers::from_values(vec![nrows, ncols]);
+    dgcmatrix_from_buffers(x_out, i, p, dim)
 }
 
 #[extendr]
@@ -321,8 +351,8 @@ fn graph_to_neighbor_helper(
     nrows: i32,
     ncols: i32,
 ) -> extendr_api::Result<Robj> {
-    let mat = CscSlots::from_r(x, i, p, nrows, ncols);
-    graph_to_neighbor_helper_impl(mat)
+    let view = CscView::from_slots(&x, &i, &p, nrows, ncols);
+    graph_to_neighbor_helper_impl(view)
 }
 
 #[extendr]
@@ -383,7 +413,7 @@ fn integrate_data(
     let integration_matrix = CscView::from_slots(&ix, &ii, &ip, inrows, incols);
     let weights = CscView::from_slots(&wx, &wi, &wp, wnrows, wncols);
     let expression = CscView::from_slots(&ex, &ei, &ep, enrows, encols);
-    integrate_data_impl(integration_matrix, weights, expression).into_r_dgcmatrix()
+    integrate_data_r_impl(integration_matrix, weights, expression)
 }
 
 #[extendr]
@@ -401,7 +431,7 @@ fn score_helper(
     display_progress: bool,
     _nthreads: i32,
 ) -> Doubles {
-    let snn = CscSlots::from_r(x, i, p, nrows, ncols);
+    let snn = CscView::from_slots(&x, &i, &p, nrows, ncols);
     score_helper_impl(
         snn,
         &query_pca,
@@ -439,7 +469,7 @@ fn direct_snn_to_file(
     display_progress: bool,
     filename: &str,
 ) -> extendr_api::Result<Robj> {
-    direct_snn_to_file_impl(&nn_ranked, prune, display_progress, filename)?.into_r_dgcmatrix()
+    direct_snn_to_file_to_r_impl(&nn_ranked, prune, display_progress, filename)
 }
 
 #[extendr]
@@ -496,9 +526,12 @@ fn snn_smallest_nonzero_dist(
     n: i32,
     nearest_dist: Doubles,
 ) -> Doubles {
-    let snn = CscSlots::from_r(x, i, p, nrows, ncols);
-    let nd = vec_from_doubles(&nearest_dist);
-    snn_smallest_nonzero_dist_impl(snn, &mat, n, &nd)
+    let snn = CscView::from_slots(&x, &i, &p, nrows, ncols);
+    let nd = nearest_dist
+        .as_robj()
+        .as_real_slice()
+        .expect("numeric nearest_dist");
+    snn_smallest_nonzero_dist_impl(snn, &mat, n, nd)
 }
 
 #[extendr]
