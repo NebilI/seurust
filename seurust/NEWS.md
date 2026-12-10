@@ -1,3 +1,16 @@
+# seurust 0.5.1
+
+Maintenance and Seurat 6.0.1 compatibility audit release.
+
+## Deprecations
+
+* **`SparseRowVar2`, `WriteEdgeFile`, and `DirectSNNToFile`** — Now emit `.Deprecated()` warnings because Seurat (>= 5.6.0) removed these native exports. Callers are directed to `SparseRowMeanVar()` / `SparseRowVar()` and `ComputeSNN()`. Existing behavior is preserved.
+
+## Compatibility & tooling
+
+* **Seurat 6.0.1 audit** — Verified all portable native kernels in Seurat 6.0.1 are covered by `seurust`. Seurat 6.0's `cppls_cpp` and `kernelpls_cpp` are BPCells C++ `MatrixLoader` external-pointer ABI bridges (same category as `AnnoySearchCpp`) and remain intentionally unported.
+* **Upstream sync & benchmark archive** — Added `scripts/check-seurat-upstream.sh`, `scripts/record-benchmarks.sh`, the `seurat-sync-release` skill, and the `benchmarks/` history archive.
+
 # seurust 0.5.0
 
 Broad kernel optimization release delivering ~1.5× overall speedup over 0.4.0 across 41 kernels (with 11+ kernels ≥ 2× faster) while preserving full numeric parity and adding regression tests with explicit error thresholds.
