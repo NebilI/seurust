@@ -1,6 +1,7 @@
 //! Approximate PCA via the Gram matrix X X' (Seurat 5.6 `EigenGramPCA`).
 
 use crate::sparse::rmatrix_with_data;
+#[cfg(not(feature = "r-lapack"))]
 use crate::utils::use_parallel;
 use extendr_api::prelude::*;
 use nalgebra::{DMatrix, SymmetricEigen};
@@ -95,6 +96,56 @@ fn gram_xx_t_blocked(x: &[f64], nfeatures: usize, ncells: usize, n_blocks: usize
     gram
 }
 
+#[cfg(feature = "r-lapack")]
+fn gram_xx_t(x: &[f64], nfeatures: usize, ncells: usize, _nthreads: i32) -> Vec<f64> {
+    use std::os::raw::c_char;
+    extern "C" {
+        fn dsyrk_(
+            uplo: *const c_char,
+            trans: *const c_char,
+            n: *const i32,
+            k: *const i32,
+            alpha: *const f64,
+            a: *const f64,
+            lda: *const i32,
+            beta: *const f64,
+            c: *mut f64,
+            ldc: *const i32,
+        );
+    }
+    let mut gram = vec![0.0; nfeatures * nfeatures];
+    if nfeatures == 0 || ncells == 0 {
+        return gram;
+    }
+    let uplo = b"U\0".as_ptr() as *const c_char;
+    let trans = b"N\0".as_ptr() as *const c_char;
+    let n = nfeatures as i32;
+    let k = ncells as i32;
+    let alpha = 1.0;
+    let beta = 0.0;
+    unsafe {
+        dsyrk_(
+            uplo,
+            trans,
+            &n,
+            &k,
+            &alpha,
+            x.as_ptr(),
+            &n,
+            &beta,
+            gram.as_mut_ptr(),
+            &n,
+        );
+    }
+    for j in 0..nfeatures {
+        for i in 0..j {
+            gram[j + i * nfeatures] = gram[i + j * nfeatures];
+        }
+    }
+    gram
+}
+
+#[cfg(not(feature = "r-lapack"))]
 fn gram_xx_t(x: &[f64], nfeatures: usize, ncells: usize, nthreads: i32) -> Vec<f64> {
     let work = nfeatures.saturating_mul(ncells).saturating_mul(nfeatures);
     let n_blocks = gram_thread_count(nthreads, nfeatures);
@@ -105,6 +156,64 @@ fn gram_xx_t(x: &[f64], nfeatures: usize, ncells: usize, nthreads: i32) -> Vec<f
     }
 }
 
+#[cfg(feature = "r-lapack")]
+fn embeddings_xt_u_into(
+    x: &[f64],
+    loadings: &[f64],
+    nfeatures: usize,
+    ncells: usize,
+    npcs: usize,
+    embeddings: &mut [f64],
+) {
+    use std::os::raw::c_char;
+    extern "C" {
+        fn dgemm_(
+            transa: *const c_char,
+            transb: *const c_char,
+            m: *const i32,
+            n: *const i32,
+            k: *const i32,
+            alpha: *const f64,
+            a: *const f64,
+            lda: *const i32,
+            b: *const f64,
+            ldb: *const i32,
+            beta: *const f64,
+            c: *mut f64,
+            ldc: *const i32,
+        );
+    }
+    if nfeatures == 0 || ncells == 0 || npcs == 0 {
+        return;
+    }
+    debug_assert_eq!(embeddings.len(), ncells * npcs);
+    let transa = b"T\0".as_ptr() as *const c_char;
+    let transb = b"N\0".as_ptr() as *const c_char;
+    let m = ncells as i32;
+    let n = npcs as i32;
+    let k = nfeatures as i32;
+    let alpha = 1.0;
+    let beta = 0.0;
+    unsafe {
+        dgemm_(
+            transa,
+            transb,
+            &m,
+            &n,
+            &k,
+            &alpha,
+            x.as_ptr(),
+            &k,
+            loadings.as_ptr(),
+            &k,
+            &beta,
+            embeddings.as_mut_ptr(),
+            &m,
+        );
+    }
+}
+
+#[cfg(not(feature = "r-lapack"))]
 fn embeddings_xt_u_into(
     x: &[f64],
     loadings: &[f64],
@@ -283,8 +392,6 @@ fn top_eigenpairs_dsyevr(gram: &[f64], n: usize, npcs: usize) -> Option<(Vec<f64
     }
     let mut work = vec![0.0; lwork as usize];
     let mut iwork = vec![0i32; liwork as usize];
-    // `dsyevr` destroys A; query used a copy, so restore.
-    a.copy_from_slice(gram);
     m = 0;
     info = 0;
     unsafe {

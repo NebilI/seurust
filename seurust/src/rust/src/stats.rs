@@ -38,33 +38,80 @@ pub fn row_mean_dgcmatrix_impl(x: &Doubles, i: &Integers, rows: i32, cols: i32) 
 }
 
 pub fn row_var_dgcmatrix_impl(x: &Doubles, i: &Integers, rows: i32, cols: i32) -> Doubles {
+    use rayon::prelude::*;
+
     let n_rows = rows as usize;
-    let n_cols = cols as i32;
     let ncol_f = cols as f64;
-    let denom = (n_cols - 1) as f64;
+    let denom = (cols - 1) as f64;
 
     let x_data = x.as_robj().as_real_slice().expect("numeric x");
     let i_data = i.as_robj().as_integer_slice().expect("integer i");
 
-    let rowsum = row_sum_slices(x_data, i_data, rows);
-    let mut rowvar = vec![0.0; n_rows];
-    let mut nnz = vec![0i32; n_rows];
+    let mut out = doubles_uninit(n_rows);
+    if n_rows == 0 {
+        return out;
+    }
+    let dst = out
+        .as_robj_mut()
+        .as_real_slice_mut()
+        .expect("numeric output");
 
-    for (&row, &val) in i_data.iter().zip(x_data.iter()) {
-        let row_idx = row as usize;
-        let mean = rowsum[row_idx] / ncol_f;
-        let diff = val - mean;
-        rowvar[row_idx] += diff * diff;
-        nnz[row_idx] += 1;
+    let nnz = x_data.len();
+    let n_threads = rayon::current_num_threads().max(1);
+    if nnz < 32_768 || n_threads <= 1 {
+        let mut acc = vec![[0.0f64; 2]; n_rows];
+        for (&row, &val) in i_data.iter().zip(x_data.iter()) {
+            let slot = unsafe { acc.get_unchecked_mut(row as usize) };
+            slot[0] += val;
+            slot[1] += val * val;
+        }
+        for k in 0..n_rows {
+            let sum = acc[k][0];
+            let sumsq = acc[k][1];
+            dst[k] = ((sumsq - sum * sum / ncol_f) / denom).max(0.0);
+        }
+        return out;
     }
 
-    for k in 0..n_rows {
-        let mean = rowsum[k] / ncol_f;
-        let nzero = n_cols - nnz[k];
-        rowvar[k] = (rowvar[k] + mean * mean * nzero as f64) / denom;
-    }
+    let chunk_size = nnz.div_ceil(n_threads);
+    let accs: Vec<Vec<[f64; 2]>> = (0..n_threads)
+        .into_par_iter()
+        .filter_map(|t| {
+            let lo = t * chunk_size;
+            let hi = (lo + chunk_size).min(nnz);
+            if lo >= hi {
+                return None;
+            }
+            let mut acc = vec![[0.0f64; 2]; n_rows];
+            for idx in lo..hi {
+                let row = unsafe { *i_data.get_unchecked(idx) as usize };
+                let val = unsafe { *x_data.get_unchecked(idx) };
+                let slot = unsafe { acc.get_unchecked_mut(row) };
+                slot[0] += val;
+                slot[1] += val * val;
+            }
+            Some(acc)
+        })
+        .collect();
 
-    Doubles::from_values(rowvar)
+    let row_chunk = n_rows.div_ceil(accs.len().max(1)).max(64);
+    dst.par_chunks_mut(row_chunk)
+        .enumerate()
+        .for_each(|(b, out_chunk)| {
+            let r0 = b * row_chunk;
+            for (j, slot) in out_chunk.iter_mut().enumerate() {
+                let r = r0 + j;
+                let mut sum = 0.0;
+                let mut sumsq = 0.0;
+                for acc in &accs {
+                    sum += acc[r][0];
+                    sumsq += acc[r][1];
+                }
+                *slot = ((sumsq - sum * sum / ncol_f) / denom).max(0.0);
+            }
+        });
+
+    out
 }
 
 #[cfg(test)]

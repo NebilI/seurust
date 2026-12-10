@@ -1,5 +1,4 @@
 use crate::sparse::rmatrix_with_data;
-use crate::utils::use_parallel;
 use extendr_api::prelude::*;
 use rayon::prelude::*;
 
@@ -34,19 +33,27 @@ pub fn standardize_impl(mat: &RMatrix<f64>, _display_progress: bool) -> RMatrix<
     })
 }
 
-/// Column-major copy of `values` (nrows x ncols), optionally with each column
-/// centered on its mean (Eigen's `mat.rowwise() - mat.colwise().mean()`).
+/// Column-major centered copy of `values` (nrows x ncols) in a single parallel pass.
 fn column_major_copy(values: &[f64], nrows: usize, ncols: usize, center: bool) -> Vec<f64> {
-    let mut out = values.to_vec();
-    if center && nrows > 0 {
-        out.par_chunks_mut(nrows).for_each(|col| {
-            let mean = col.iter().sum::<f64>() / nrows as f64;
-            for v in col.iter_mut() {
-                *v -= mean;
+    if !center || nrows == 0 {
+        return values.to_vec();
+    }
+    let len = nrows * ncols;
+    let mut out = Vec::with_capacity(len);
+    #[allow(clippy::uninit_vec)]
+    unsafe {
+        out.set_len(len);
+    }
+    let inv_n = 1.0 / nrows as f64;
+    out.par_chunks_mut(nrows)
+        .enumerate()
+        .for_each(|(c, out_col)| {
+            let in_col = &values[c * nrows..(c + 1) * nrows];
+            let mean = in_col.iter().sum::<f64>() * inv_n;
+            for (dst, &src) in out_col.iter_mut().zip(in_col.iter()) {
+                *dst = src - mean;
             }
         });
-    }
-    debug_assert_eq!(out.len(), nrows * ncols);
     out
 }
 
@@ -110,24 +117,78 @@ fn crossprod_blocks(
 pub fn fast_cov_impl(mat: &RMatrix<f64>, center: bool) -> RMatrix<f64> {
     let n = mat.nrows();
     let p = mat.ncols();
-    let values = column_major_copy(mat.data(), n, p, center);
     let denom = n as f64 - 1.0;
-
-    let mut out = RMatrix::<f64>::new(p, p);
     if p == 0 {
-        return out;
+        return RMatrix::<f64>::new(0, 0);
     }
-    let cov = out.data_mut();
-    // X^T X is symmetric: compute the upper triangle block-wise, then mirror.
-    crossprod_blocks(&values, &values, n, p, p, cov, |_, j1| j1);
-    for j in 0..p {
-        for i in 0..=j {
-            let v = cov[i + j * p] / denom;
-            cov[i + j * p] = v;
-            cov[j + i * p] = v;
+    let centered;
+    let src: &[f64] = if center {
+        centered = column_major_copy(mat.data(), n, p, true);
+        &centered
+    } else {
+        mat.data()
+    };
+
+    rmatrix_with_data(p, p, |cov| {
+        #[cfg(feature = "r-lapack")]
+        {
+            use std::os::raw::c_char;
+            extern "C" {
+                fn dsyrk_(
+                    uplo: *const c_char,
+                    trans: *const c_char,
+                    n: *const i32,
+                    k: *const i32,
+                    alpha: *const f64,
+                    a: *const f64,
+                    lda: *const i32,
+                    beta: *const f64,
+                    c: *mut f64,
+                    ldc: *const i32,
+                );
+            }
+            if n == 0 {
+                cov.fill(0.0);
+            } else {
+                let uplo = b"U\0".as_ptr() as *const c_char;
+                let trans = b"T\0".as_ptr() as *const c_char;
+                let p_i = p as i32;
+                let n_i = n as i32;
+                let alpha = 1.0 / denom;
+                let beta = 0.0;
+                unsafe {
+                    dsyrk_(
+                        uplo,
+                        trans,
+                        &p_i,
+                        &n_i,
+                        &alpha,
+                        src.as_ptr(),
+                        &n_i,
+                        &beta,
+                        cov.as_mut_ptr(),
+                        &p_i,
+                    );
+                }
+                for j in 0..p {
+                    for i in 0..j {
+                        cov[j + i * p] = cov[i + j * p];
+                    }
+                }
+            }
         }
-    }
-    out
+        #[cfg(not(feature = "r-lapack"))]
+        {
+            crossprod_blocks(src, src, n, p, p, cov, |_, j1| j1);
+            for j in 0..p {
+                for i in 0..=j {
+                    let v = cov[i + j * p] / denom;
+                    cov[i + j * p] = v;
+                    cov[j + i * p] = v;
+                }
+            }
+        }
+    })
 }
 
 pub fn fast_cov_mats_impl(
@@ -144,20 +205,28 @@ pub fn fast_cov_mats_impl(
     }
     let p1 = mat1.ncols();
     let p2 = mat2.ncols();
-    let values1 = column_major_copy(mat1.data(), n, p1, center);
-    let values2 = column_major_copy(mat2.data(), n, p2, center);
     let denom = n as f64 - 1.0;
 
-    let mut out = RMatrix::<f64>::new(p1, p2);
-    let cov = out.data_mut();
-    crossprod_blocks(&values1, &values2, n, p1, p2, cov, |_, _| p1);
-    if use_parallel(cov.len(), cov.len()) {
-        cov.par_iter_mut().for_each(|v| *v /= denom);
+    let c1;
+    let c2;
+    let (s1, s2): (&[f64], &[f64]) = if center {
+        c1 = column_major_copy(mat1.data(), n, p1, true);
+        c2 = column_major_copy(mat2.data(), n, p2, true);
+        (&c1, &c2)
     } else {
-        for v in cov.iter_mut() {
-            *v /= denom;
+        (mat1.data(), mat2.data())
+    };
+
+    let out = rmatrix_with_data(p1, p2, |cov| {
+        if p1 == 0 || p2 == 0 {
+            return;
         }
-    }
+        crossprod_blocks(s1, s2, n, p1, p2, cov, |_, _| p1);
+        let inv_denom = 1.0 / denom;
+        for v in cov.iter_mut() {
+            *v *= inv_denom;
+        }
+    });
     Ok(out)
 }
 
@@ -178,13 +247,32 @@ pub fn fast_rbind_impl(
     let a = mat1.data();
     let b = mat2.data();
 
-    let mut out = RMatrix::<f64>::new(n, ncols);
-    if n > 0 {
-        for (c, col) in out.data_mut().chunks_mut(n).enumerate() {
-            col[..n1].copy_from_slice(&a[c * n1..(c + 1) * n1]);
-            col[n1..].copy_from_slice(&b[c * n2..(c + 1) * n2]);
+    let out = rmatrix_with_data(n, ncols, |data| {
+        if n == 0 || ncols == 0 {
+            return;
         }
-    }
+        if n.saturating_mul(ncols) >= 2_000_000 {
+            let cols_per_chunk = (ncols / (rayon::current_num_threads() * 4).max(1)).max(16);
+            data.par_chunks_mut(n * cols_per_chunk)
+                .enumerate()
+                .for_each(|(chunk_idx, chunk)| {
+                    let c0 = chunk_idx * cols_per_chunk;
+                    let chunk_cols = chunk.len() / n;
+                    for offset in 0..chunk_cols {
+                        let c = c0 + offset;
+                        let col = &mut chunk[offset * n..(offset + 1) * n];
+                        col[..n1].copy_from_slice(&a[c * n1..(c + 1) * n1]);
+                        col[n1..].copy_from_slice(&b[c * n2..(c + 1) * n2]);
+                    }
+                });
+        } else {
+            for c in 0..ncols {
+                let col = &mut data[c * n..(c + 1) * n];
+                col[..n1].copy_from_slice(&a[c * n1..(c + 1) * n1]);
+                col[n1..].copy_from_slice(&b[c * n2..(c + 1) * n2]);
+            }
+        }
+    });
     Ok(out)
 }
 
@@ -208,43 +296,77 @@ pub fn fast_dense_row_scale_impl(
     let full_rows = mat.nrows();
     let cols = mat.ncols();
     let values = mat.data();
-    let (n_sel, selected) = if features.is_empty() {
-        (full_rows, (0..full_rows as i32).collect::<Vec<_>>())
+    let all_features = features.is_empty();
+    let (n_sel, sel): (usize, Vec<usize>) = if all_features {
+        (full_rows, Vec::new())
     } else {
-        (features.len(), features.to_vec())
+        (
+            features.len(),
+            features.iter().map(|&r| r.max(0) as usize).collect(),
+        )
     };
-    let sel: Vec<usize> = selected.iter().map(|&r| r.max(0) as usize).collect();
 
-    let mut row_sum = vec![0.0; n_sel];
-    let mut row_sq_sum = vec![0.0; n_sel];
-    for col in 0..cols {
-        let col_ptr = col * full_rows;
-        for row in 0..n_sel {
-            let value = values[col_ptr + sel[row]];
-            row_sum[row] += value;
-            row_sq_sum[row] += value * value;
-        }
-    }
+    let n_chunks = (rayon::current_num_threads() * 2)
+        .clamp(1, 32)
+        .min(cols.max(1));
+    let col_chunk = cols.div_ceil(n_chunks).max(1);
+    let accs: Vec<Vec<[f64; 2]>> = (0..n_chunks)
+        .into_par_iter()
+        .filter_map(|c| {
+            let c0 = c * col_chunk;
+            let c1 = (c0 + col_chunk).min(cols);
+            if c0 >= c1 {
+                return None;
+            }
+            let mut acc = vec![[0.0f64; 2]; n_sel];
+            if all_features {
+                for col in c0..c1 {
+                    let col_slice = &values[col * full_rows..(col + 1) * full_rows];
+                    for row in 0..n_sel {
+                        let value = unsafe { *col_slice.get_unchecked(row) };
+                        let slot = unsafe { acc.get_unchecked_mut(row) };
+                        slot[0] += value;
+                        slot[1] += value * value;
+                    }
+                }
+            } else {
+                for col in c0..c1 {
+                    let col_ptr = col * full_rows;
+                    for row in 0..n_sel {
+                        let value =
+                            unsafe { *values.get_unchecked(col_ptr + *sel.get_unchecked(row)) };
+                        let slot = unsafe { acc.get_unchecked_mut(row) };
+                        slot[0] += value;
+                        slot[1] += value * value;
+                    }
+                }
+            }
+            Some(acc)
+        })
+        .collect();
 
     let clip = scale_max.is_finite();
     let cols_d = cols as f64;
+    let denom = (cols.max(2) - 1) as f64;
     let mut mu = vec![0.0; n_sel];
     let mut inv_sigma = vec![0.0; n_sel];
     let mut valid = vec![false; n_sel];
     for row in 0..n_sel {
-        let mean = if cols == 0 {
-            0.0
-        } else {
-            row_sum[row] / cols_d
-        };
+        let mut sum = 0.0;
+        let mut sq_sum = 0.0;
+        for acc in &accs {
+            sum += acc[row][0];
+            sq_sum += acc[row][1];
+        }
+        let mean = if cols == 0 { 0.0 } else { sum / cols_d };
         mu[row] = if center { mean } else { 0.0 };
         let sigma = if scale {
             let numerator = if center {
-                row_sq_sum[row] - (row_sum[row] * row_sum[row] / cols_d)
+                sq_sum - (sum * sum / cols_d)
             } else {
-                row_sq_sum[row]
+                sq_sum
             };
-            (numerator / (cols.max(2) - 1) as f64).sqrt()
+            (numerator / denom).sqrt()
         } else {
             1.0
         };
@@ -254,18 +376,59 @@ pub fn fast_dense_row_scale_impl(
         }
     }
 
+    let cols_per_chunk = (cols / (rayon::current_num_threads() * 4).max(1)).max(16);
     rmatrix_with_data(n_sel, cols, |out| {
-        out.par_chunks_mut(n_sel.max(1))
+        if n_sel == 0 || cols == 0 {
+            return;
+        }
+        out.par_chunks_mut(n_sel * cols_per_chunk)
             .enumerate()
-            .for_each(|(col, out_col)| {
-                let col_ptr = col * full_rows;
-                for row in 0..n_sel {
-                    if valid[row] {
-                        let mut value = (values[col_ptr + sel[row]] - mu[row]) * inv_sigma[row];
-                        if clip {
-                            value = scale_clip(value, scale_max);
+            .for_each(|(chunk_idx, chunk)| {
+                let c0 = chunk_idx * cols_per_chunk;
+                let chunk_cols = chunk.len() / n_sel;
+                for offset in 0..chunk_cols {
+                    let col = c0 + offset;
+                    let col_ptr = col * full_rows;
+                    let out_col = &mut chunk[offset * n_sel..(offset + 1) * n_sel];
+                    if all_features {
+                        let src = &values[col_ptr..col_ptr + n_sel];
+                        for row in 0..n_sel {
+                            if unsafe { *valid.get_unchecked(row) } {
+                                let mut value = (unsafe { *src.get_unchecked(row) }
+                                    - unsafe { *mu.get_unchecked(row) })
+                                    * unsafe { *inv_sigma.get_unchecked(row) };
+                                if clip {
+                                    value = scale_clip(value, scale_max);
+                                }
+                                unsafe {
+                                    *out_col.get_unchecked_mut(row) = value;
+                                }
+                            } else {
+                                unsafe {
+                                    *out_col.get_unchecked_mut(row) = 0.0;
+                                }
+                            }
                         }
-                        out_col[row] = value;
+                    } else {
+                        for row in 0..n_sel {
+                            if unsafe { *valid.get_unchecked(row) } {
+                                let src_val = unsafe {
+                                    *values.get_unchecked(col_ptr + *sel.get_unchecked(row))
+                                };
+                                let mut value = (src_val - unsafe { *mu.get_unchecked(row) })
+                                    * unsafe { *inv_sigma.get_unchecked(row) };
+                                if clip {
+                                    value = scale_clip(value, scale_max);
+                                }
+                                unsafe {
+                                    *out_col.get_unchecked_mut(row) = value;
+                                }
+                            } else {
+                                unsafe {
+                                    *out_col.get_unchecked_mut(row) = 0.0;
+                                }
+                            }
+                        }
                     }
                 }
             });

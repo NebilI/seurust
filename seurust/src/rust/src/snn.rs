@@ -1,4 +1,4 @@
-use crate::sparse::{csc_slots_from_sorted_triplets, CscSlots, CscView};
+use crate::sparse::{build_dgcmatrix, csc_slots_from_sorted_triplets, doubles_uninit, CscSlots, CscView};
 use extendr_api::prelude::*;
 use rayon::prelude::*;
 use sprs::{CsMat, TriMat};
@@ -44,6 +44,7 @@ fn validate_nn_ranked_data(data: &[f64], n_cells: usize, k: usize) -> extendr_ap
 struct NeighborIndex {
     n_cells: usize,
     k: usize,
+    has_dups: bool,
     nuniq: Vec<u32>,
     nbr: Vec<u32>,
     nbr_wt: Vec<u32>,
@@ -58,51 +59,108 @@ fn build_neighbor_index(data: &[f64], n_cells: usize, k: usize) -> NeighborIndex
     let mut nbr = vec![0u32; n_cells.saturating_mul(k)];
     let mut nbr_wt = vec![0u32; n_cells.saturating_mul(k)];
 
-    for rank in 0..k {
-        let base = rank * n_cells;
-        for cell in 0..n_cells {
-            let m = data[base + cell] as u32 - 1;
-            let start = cell * k;
-            let n = nuniq[cell] as usize;
-            if let Some(j) = nbr[start..start + n].iter().position(|&id| id == m) {
-                nbr_wt[start + j] += 1;
-            } else {
-                nbr[start + n] = m;
-                nbr_wt[start + n] = 1;
-                nuniq[cell] += 1;
+    if n_cells >= 256 && k > 0 {
+        let chunk_cells = (n_cells / (rayon::current_num_threads() * 2).max(1)).max(32);
+        nuniq
+            .par_chunks_mut(chunk_cells)
+            .zip(nbr.par_chunks_mut(chunk_cells * k))
+            .zip(nbr_wt.par_chunks_mut(chunk_cells * k))
+            .enumerate()
+            .for_each(|(c_idx, ((nu_c, nbr_c), wt_c))| {
+                let base_cell = c_idx * chunk_cells;
+                let mut tmp = vec![0u32; k];
+                for offset in 0..nu_c.len() {
+                    let cell = base_cell + offset;
+                    for rank in 0..k {
+                        tmp[rank] = unsafe { *data.get_unchecked(rank * n_cells + cell) } as u32 - 1;
+                    }
+                    tmp.sort_unstable();
+                    let dst_base = offset * k;
+                    let mut n = 0usize;
+                    let mut idx = 0usize;
+                    while idx < k {
+                        let m = tmp[idx];
+                        let mut w = 1u32;
+                        idx += 1;
+                        while idx < k && tmp[idx] == m {
+                            w += 1;
+                            idx += 1;
+                        }
+                        nbr_c[dst_base + n] = m;
+                        wt_c[dst_base + n] = w;
+                        n += 1;
+                    }
+                    nu_c[offset] = n as u32;
+                }
+            });
+    } else {
+        for rank in 0..k {
+            let base = rank * n_cells;
+            for cell in 0..n_cells {
+                let m = data[base + cell] as u32 - 1;
+                let start = cell * k;
+                let n = nuniq[cell] as usize;
+                if let Some(j) = nbr[start..start + n].iter().position(|&id| id == m) {
+                    nbr_wt[start + j] += 1;
+                } else {
+                    nbr[start + n] = m;
+                    nbr_wt[start + n] = 1;
+                    nuniq[cell] += 1;
+                }
             }
         }
     }
 
     let mut inv_count = vec![0u32; n_cells];
+    let mut total_uniq = 0usize;
     for cell in 0..n_cells {
         let start = cell * k;
-        for j in 0..nuniq[cell] as usize {
+        let nu = nuniq[cell] as usize;
+        total_uniq += nu;
+        for j in 0..nu {
             inv_count[nbr[start + j] as usize] += 1;
         }
     }
+    let has_dups = total_uniq != n_cells * k;
     let mut inv_ptr = vec![0u32; n_cells + 1];
     for m in 0..n_cells {
         inv_ptr[m + 1] = inv_ptr[m] + inv_count[m];
     }
     let total = inv_ptr[n_cells] as usize;
     let mut inv_cells = vec![0u32; total];
-    let mut inv_wt = vec![0u32; total];
+    let mut inv_wt = if has_dups { vec![0u32; total] } else { Vec::new() };
     let mut inv_next = inv_ptr.clone();
-    for cell in 0..n_cells {
-        let start = cell * k;
-        for j in 0..nuniq[cell] as usize {
-            let m = nbr[start + j] as usize;
-            let pos = inv_next[m] as usize;
-            inv_next[m] += 1;
-            inv_cells[pos] = cell as u32;
-            inv_wt[pos] = nbr_wt[start + j];
+    if has_dups {
+        for cell in 0..n_cells {
+            let start = cell * k;
+            for j in 0..nuniq[cell] as usize {
+                let m = nbr[start + j] as usize;
+                let pos = inv_next[m] as usize;
+                inv_next[m] += 1;
+                inv_cells[pos] = cell as u32;
+                inv_wt[pos] = nbr_wt[start + j];
+            }
+        }
+    } else {
+        for cell in 0..n_cells {
+            let start = cell * k;
+            for j in 0..k {
+                let m = unsafe { *nbr.get_unchecked(start + j) } as usize;
+                let pos = unsafe {
+                    let p = inv_next.get_unchecked_mut(m);
+                    let cur = *p as usize;
+                    *p = (cur + 1) as u32;
+                    cur
+                };
+                unsafe { *inv_cells.get_unchecked_mut(pos) = cell as u32 };
+            }
         }
     }
 
     NeighborIndex {
         n_cells,
         k,
+        has_dups,
         nuniq,
         nbr,
         nbr_wt,
@@ -112,11 +170,27 @@ fn build_neighbor_index(data: &[f64], n_cells: usize, k: usize) -> NeighborIndex
     }
 }
 
+fn build_scaled_lut(k: usize) -> Vec<f64> {
+    let k_f = k as f64;
+    (0..=k).map(|c| scaled_snn(c as f64, k_f)).collect()
+}
+
+#[inline(always)]
+fn lookup_scaled(count: u32, lut: &[f64], k_f: f64) -> f64 {
+    let c = count as usize;
+    if c < lut.len() {
+        unsafe { *lut.get_unchecked(c) }
+    } else {
+        scaled_snn(count as f64, k_f)
+    }
+}
+
 fn accumulate_column(
     index: &NeighborIndex,
     col: usize,
     k_f: f64,
     prune: f64,
+    lut: &[f64],
     accum: &mut [u32],
     marks: &mut [u32],
     touched: &mut Vec<usize>,
@@ -131,33 +205,56 @@ fn accumulate_column(
     }
     touched.clear();
     let start = col * index.k;
-    for j in 0..index.nuniq[col] as usize {
-        let m = index.nbr[start + j] as usize;
-        let col_weight = index.nbr_wt[start + j];
-        let inv_lo = index.inv_ptr[m] as usize;
-        let inv_hi = index.inv_ptr[m + 1] as usize;
-        for pos in inv_lo..inv_hi {
-            let row = index.inv_cells[pos] as usize;
-            let weight = index.inv_wt[pos] * col_weight;
-            if marks[row] == *stamp {
-                accum[row] += weight;
-            } else {
-                marks[row] = *stamp;
-                accum[row] = weight;
-                touched.push(row);
+    if !index.has_dups {
+        for j in 0..index.k {
+            let m = unsafe { *index.nbr.get_unchecked(start + j) } as usize;
+            let inv_lo = unsafe { *index.inv_ptr.get_unchecked(m) } as usize;
+            let inv_hi = unsafe { *index.inv_ptr.get_unchecked(m + 1) } as usize;
+            for pos in inv_lo..inv_hi {
+                let row = unsafe { *index.inv_cells.get_unchecked(pos) as usize };
+                unsafe {
+                    let mark = marks.get_unchecked_mut(row);
+                    if *mark == *stamp {
+                        *accum.get_unchecked_mut(row) += 1;
+                    } else {
+                        *mark = *stamp;
+                        *accum.get_unchecked_mut(row) = 1;
+                        touched.push(row);
+                    }
+                }
+            }
+        }
+    } else {
+        let nuniq = index.nuniq[col] as usize;
+        for j in 0..nuniq {
+            let m = index.nbr[start + j] as usize;
+            let col_weight = index.nbr_wt[start + j];
+            let inv_lo = index.inv_ptr[m] as usize;
+            let inv_hi = index.inv_ptr[m + 1] as usize;
+            for pos in inv_lo..inv_hi {
+                let row = unsafe { *index.inv_cells.get_unchecked(pos) as usize };
+                let weight = unsafe { *index.inv_wt.get_unchecked(pos) } * col_weight;
+                unsafe {
+                    let mark = marks.get_unchecked_mut(row);
+                    if *mark == *stamp {
+                        *accum.get_unchecked_mut(row) += weight;
+                    } else {
+                        *mark = *stamp;
+                        *accum.get_unchecked_mut(row) = weight;
+                        touched.push(row);
+                    }
+                }
             }
         }
     }
-    touched.retain(|&row| scaled_snn(accum[row] as f64, k_f) >= prune);
+    touched.retain(|&row| lookup_scaled(unsafe { *accum.get_unchecked(row) }, lut, k_f) >= prune);
     touched.sort_unstable();
-    i_col.clear();
-    x_col.clear();
-    i_col.extend(touched.iter().map(|&row| row as i32));
-    x_col.extend(
-        touched
-            .iter()
-            .map(|&row| scaled_snn(accum[row] as f64, k_f)),
-    );
+    i_col.reserve(touched.len());
+    x_col.reserve(touched.len());
+    for &row in touched.iter() {
+        i_col.push(row as i32);
+        x_col.push(lookup_scaled(unsafe { *accum.get_unchecked(row) }, lut, k_f));
+    }
 }
 
 /// SNN[i,l] = sum_m N[i,m] * N[l,m] where N counts neighbor multiplicity.
@@ -296,6 +393,144 @@ fn csc_slots_to_triplets(slots: &CscSlots) -> Vec<(usize, usize, f64)> {
     triplets
 }
 
+struct SnnChunk {
+    col_lens: Vec<i32>,
+    i_buf: Vec<i32>,
+    x_buf: Vec<f64>,
+}
+
+fn compute_snn_chunks_from_data(
+    data: &[f64],
+    n_cells: usize,
+    k: usize,
+    prune: f64,
+) -> Vec<SnnChunk> {
+    let index = build_neighbor_index(data, n_cells, k);
+    let k_f = k as f64;
+    let lut = build_scaled_lut(k);
+
+    if n_cells < 256 {
+        let mut accum = vec![0u32; n_cells];
+        let mut marks = vec![0u32; n_cells];
+        let mut stamp = 1u32;
+        let mut touched = Vec::new();
+        let mut col_lens = Vec::with_capacity(n_cells);
+        let mut i_buf = Vec::new();
+        let mut x_buf = Vec::new();
+        for col in 0..n_cells {
+            let before = i_buf.len();
+            accumulate_column(
+                &index,
+                col,
+                k_f,
+                prune,
+                &lut,
+                &mut accum,
+                &mut marks,
+                &mut touched,
+                &mut stamp,
+                &mut i_buf,
+                &mut x_buf,
+            );
+            col_lens.push((i_buf.len() - before) as i32);
+        }
+        return vec![SnnChunk {
+            col_lens,
+            i_buf,
+            x_buf,
+        }];
+    }
+
+    let n_chunks = (rayon::current_num_threads() * 2).clamp(1, 64).min(n_cells);
+    let chunk_size = n_cells.div_ceil(n_chunks);
+    let ranges: Vec<(usize, usize)> = (0..n_chunks)
+        .filter_map(|c| {
+            let lo = c * chunk_size;
+            let hi = (lo + chunk_size).min(n_cells);
+            (lo < hi).then_some((lo, hi))
+        })
+        .collect();
+
+    ranges
+        .into_par_iter()
+        .map(|(lo, hi)| {
+            let mut accum = vec![0u32; n_cells];
+            let mut marks = vec![0u32; n_cells];
+            let mut stamp = 1u32;
+            let mut touched = Vec::with_capacity(k * 4);
+            let cols = hi - lo;
+            let mut col_lens = Vec::with_capacity(cols);
+            let mut i_buf = Vec::with_capacity(cols * k);
+            let mut x_buf = Vec::with_capacity(cols * k);
+            for col in lo..hi {
+                let before = i_buf.len();
+                accumulate_column(
+                    &index,
+                    col,
+                    k_f,
+                    prune,
+                    &lut,
+                    &mut accum,
+                    &mut marks,
+                    &mut touched,
+                    &mut stamp,
+                    &mut i_buf,
+                    &mut x_buf,
+                );
+                col_lens.push((i_buf.len() - before) as i32);
+            }
+            SnnChunk {
+                col_lens,
+                i_buf,
+                x_buf,
+            }
+        })
+        .collect()
+}
+
+fn snn_chunks_to_csc(n_cells: usize, chunks: Vec<SnnChunk>) -> CscSlots {
+    let nnz: usize = chunks.iter().map(|c| c.i_buf.len()).sum();
+    let mut i = Vec::with_capacity(nnz);
+    let mut x = Vec::with_capacity(nnz);
+    let mut p = Vec::with_capacity(n_cells + 1);
+    let mut offset = 0i32;
+    p.push(0);
+    for chunk in chunks {
+        for len in chunk.col_lens {
+            offset += len;
+            p.push(offset);
+        }
+        i.extend_from_slice(&chunk.i_buf);
+        x.extend_from_slice(&chunk.x_buf);
+    }
+    CscSlots {
+        x,
+        i,
+        p,
+        nrows: n_cells as i32,
+        ncols: n_cells as i32,
+    }
+}
+
+fn snn_chunks_to_r_dgcmatrix(n_cells: usize, chunks: &[SnnChunk]) -> extendr_api::Result<Robj> {
+    let nnz: usize = chunks.iter().map(|c| c.i_buf.len()).sum();
+    build_dgcmatrix(n_cells as i32, n_cells as i32, nnz, |x_s, i_s, p_s| {
+        p_s[0] = 0;
+        let mut col_idx = 0usize;
+        let mut offset = 0usize;
+        for chunk in chunks {
+            let len = chunk.i_buf.len();
+            i_s[offset..offset + len].copy_from_slice(&chunk.i_buf);
+            x_s[offset..offset + len].copy_from_slice(&chunk.x_buf);
+            for &clen in &chunk.col_lens {
+                offset += clen as usize;
+                col_idx += 1;
+                p_s[col_idx] = offset as i32;
+            }
+        }
+    })
+}
+
 /// Custom SNN kernel that avoids materializing and globally sorting every pair key.
 fn compute_snn_accumulating_csc_from_data(
     data: &[f64],
@@ -305,12 +540,11 @@ fn compute_snn_accumulating_csc_from_data(
 ) -> CscSlots {
     let index = build_neighbor_index(data, n_cells, k);
     let k_f = k as f64;
+    let lut = build_scaled_lut(k);
     let mut accum = vec![0u32; n_cells];
     let mut marks = vec![0u32; n_cells];
     let mut stamp = 1u32;
     let mut touched = Vec::new();
-    let mut i_col = Vec::new();
-    let mut x_col = Vec::new();
     let mut x = Vec::new();
     let mut i = Vec::new();
     let mut p = Vec::with_capacity(n_cells + 1);
@@ -322,15 +556,14 @@ fn compute_snn_accumulating_csc_from_data(
             col,
             k_f,
             prune,
+            &lut,
             &mut accum,
             &mut marks,
             &mut touched,
             &mut stamp,
-            &mut i_col,
-            &mut x_col,
+            &mut i,
+            &mut x,
         );
-        i.extend_from_slice(&i_col);
-        x.extend_from_slice(&x_col);
     }
     p.push(x.len() as i32);
 
@@ -349,73 +582,13 @@ fn compute_snn_accumulating_csc_parallel_from_data(
     k: usize,
     prune: f64,
 ) -> CscSlots {
-    let index = build_neighbor_index(data, n_cells, k);
-
-    struct Scratch {
-        accum: Vec<u32>,
-        marks: Vec<u32>,
-        touched: Vec<usize>,
-        stamp: u32,
-        i_col: Vec<i32>,
-        x_col: Vec<f64>,
-    }
-
-    let k_f = k as f64;
-    let columns: Vec<(Vec<i32>, Vec<f64>)> = (0..n_cells)
-        .into_par_iter()
-        .map_init(
-            || Scratch {
-                accum: vec![0u32; n_cells],
-                marks: vec![0u32; n_cells],
-                touched: Vec::new(),
-                stamp: 1,
-                i_col: Vec::new(),
-                x_col: Vec::new(),
-            },
-            |scratch, col| {
-                accumulate_column(
-                    &index,
-                    col,
-                    k_f,
-                    prune,
-                    &mut scratch.accum,
-                    &mut scratch.marks,
-                    &mut scratch.touched,
-                    &mut scratch.stamp,
-                    &mut scratch.i_col,
-                    &mut scratch.x_col,
-                );
-                (scratch.i_col.clone(), scratch.x_col.clone())
-            },
-        )
-        .collect();
-
-    let nnz: usize = columns.iter().map(|(_, x_col)| x_col.len()).sum();
-    let mut i = Vec::with_capacity(nnz);
-    let mut x = Vec::with_capacity(nnz);
-    let mut p = Vec::with_capacity(n_cells + 1);
-    for (i_col, x_col) in columns {
-        p.push(x.len() as i32);
-        i.extend(i_col);
-        x.extend(x_col);
-    }
-    p.push(x.len() as i32);
-
-    CscSlots {
-        x,
-        i,
-        p,
-        nrows: n_cells as i32,
-        ncols: n_cells as i32,
-    }
+    let chunks = compute_snn_chunks_from_data(data, n_cells, k, prune);
+    snn_chunks_to_csc(n_cells, chunks)
 }
 
 fn compute_snn_best_csc_from_data(data: &[f64], n_cells: usize, k: usize, prune: f64) -> CscSlots {
-    if n_cells >= 256 {
-        compute_snn_accumulating_csc_parallel_from_data(data, n_cells, k, prune)
-    } else {
-        compute_snn_accumulating_csc_from_data(data, n_cells, k, prune)
-    }
+    let chunks = compute_snn_chunks_from_data(data, n_cells, k, prune);
+    snn_chunks_to_csc(n_cells, chunks)
 }
 
 fn compute_snn_accumulating_from_data(
@@ -465,7 +638,8 @@ pub fn compute_snn_to_r_impl(nn_ranked: &RMatrix<f64>, prune: f64) -> extendr_ap
     let k = nn_ranked.ncols();
     let data = nn_ranked_data(nn_ranked);
     validate_nn_ranked_data(data, n_cells, k)?;
-    compute_snn_best_csc_from_data(data, n_cells, k, prune).into_r_dgcmatrix()
+    let chunks = compute_snn_chunks_from_data(data, n_cells, k, prune);
+    snn_chunks_to_r_dgcmatrix(n_cells, &chunks)
 }
 
 /// Compute SNN = (neighbor_matrix * neighbor_matrix^T), scaled and pruned.
@@ -574,38 +748,128 @@ fn append_g15(out: &mut Vec<u8>, val: f64) {
     }
 }
 
+struct G15Cache {
+    keys: [u64; 64],
+    vals: [[u8; 32]; 64],
+    lens: [u8; 64],
+    count: usize,
+}
+
+impl G15Cache {
+    fn new() -> Self {
+        Self {
+            keys: [0u64; 64],
+            vals: [[0u8; 32]; 64],
+            lens: [0u8; 64],
+            count: 0,
+        }
+    }
+
+    #[inline]
+    fn append(&mut self, out: &mut Vec<u8>, val: f64) {
+        let bits = val.to_bits();
+        for idx in 0..self.count {
+            if self.keys[idx] == bits {
+                let len = self.lens[idx] as usize;
+                out.extend_from_slice(&self.vals[idx][..len]);
+                return;
+            }
+        }
+        let start = out.len();
+        append_g15(out, val);
+        let len = out.len() - start;
+        if self.count < 64 && len <= 32 {
+            let slot = self.count;
+            self.keys[slot] = bits;
+            self.vals[slot][..len].copy_from_slice(&out[start..]);
+            self.lens[slot] = len as u8;
+            self.count += 1;
+        }
+    }
+}
+
 pub fn write_edge_file_impl(
     snn: &CscView<'_>,
     filename: &str,
     _display_progress: bool,
 ) -> extendr_api::Result<()> {
     use std::fs::File;
-    use std::io::{BufWriter, Write};
+    use std::io::Write;
 
     let io_err = |err: std::io::Error| {
         extendr_api::Error::Other(format!("failed to write edge file '{filename}': {err}"))
     };
     let ncols = snn.ncols as usize;
-    let mut buf = Vec::with_capacity(snn.x.len().saturating_mul(24));
+    let mut buf = Vec::with_capacity(snn.x.len().saturating_mul(16));
+    let mut g15 = G15Cache::new();
     for col in 0..ncols {
         let start = snn.p[col] as usize;
         let end = snn.p[col + 1] as usize;
-        for idx in start..end {
+        let rows = &snn.i[start..end];
+        let first = rows.partition_point(|&r| (r as usize) <= col);
+        for idx in (start + first)..end {
             let row = snn.i[idx] as usize;
-            if col >= row {
-                continue;
-            }
             push_usize(&mut buf, col);
             buf.push(b'\t');
             push_usize(&mut buf, row);
             buf.push(b'\t');
-            append_g15(&mut buf, snn.x[idx]);
+            g15.append(&mut buf, snn.x[idx]);
             buf.push(b'\n');
         }
     }
-    let mut file = BufWriter::new(File::create(filename).map_err(io_err)?);
+    let mut file = File::create(filename).map_err(io_err)?;
     file.write_all(&buf).map_err(io_err)?;
-    file.flush().map_err(io_err)
+    Ok(())
+}
+
+fn write_edge_file_from_chunks(chunks: &[SnnChunk], filename: &str) -> extendr_api::Result<()> {
+    use std::fs::File;
+    use std::io::Write;
+
+    let io_err = |err: std::io::Error| {
+        extendr_api::Error::Other(format!("failed to write edge file '{filename}': {err}"))
+    };
+    let total_nnz: usize = chunks.iter().map(|c| c.i_buf.len()).sum();
+    let mut buf = Vec::with_capacity(total_nnz.saturating_mul(16));
+    let mut g15 = G15Cache::new();
+    let mut col = 0usize;
+    for chunk in chunks {
+        let mut pos = 0usize;
+        for &clen in &chunk.col_lens {
+            let end = pos + clen as usize;
+            let rows = &chunk.i_buf[pos..end];
+            let first = rows.partition_point(|&r| (r as usize) <= col);
+            for idx in (pos + first)..end {
+                let row = chunk.i_buf[idx] as usize;
+                push_usize(&mut buf, col);
+                buf.push(b'\t');
+                push_usize(&mut buf, row);
+                buf.push(b'\t');
+                g15.append(&mut buf, chunk.x_buf[idx]);
+                buf.push(b'\n');
+            }
+            pos = end;
+            col += 1;
+        }
+    }
+    let mut file = File::create(filename).map_err(io_err)?;
+    file.write_all(&buf).map_err(io_err)?;
+    Ok(())
+}
+
+pub fn direct_snn_to_file_to_r_impl(
+    nn_ranked: &RMatrix<f64>,
+    prune: f64,
+    _display_progress: bool,
+    filename: &str,
+) -> extendr_api::Result<Robj> {
+    let n_cells = nn_ranked.nrows();
+    let k = nn_ranked.ncols();
+    let data = nn_ranked_data(nn_ranked);
+    validate_nn_ranked_data(data, n_cells, k)?;
+    let chunks = compute_snn_chunks_from_data(data, n_cells, k, prune);
+    write_edge_file_from_chunks(&chunks, filename)?;
+    snn_chunks_to_r_dgcmatrix(n_cells, &chunks)
 }
 
 pub fn direct_snn_to_file_impl(
@@ -620,64 +884,99 @@ pub fn direct_snn_to_file_impl(
 }
 
 pub fn snn_smallest_nonzero_dist_impl(
-    snn: CscSlots,
+    snn: CscView<'_>,
     mat: &RMatrix<f64>,
     n: i32,
     nearest_dist: &[f64],
 ) -> Doubles {
-    use crate::sparse::ndarray_from_rmatrix;
-    use crate::utils::{row_euclidean_dist, sort_indexes};
-
-    let mat_arr = ndarray_from_rmatrix(mat);
+    let mat_nrows = mat.nrows();
+    let mat_ncols = mat.ncols();
+    let mat_data = mat.as_robj().as_real_slice().expect("numeric mat");
     let ncols = snn.ncols as usize;
-    let mut results = Vec::with_capacity(ncols);
+    let n_req = n.max(0) as usize;
 
-    for col in 0..ncols {
-        let start = snn.p[col] as usize;
-        let end = snn.p[col + 1] as usize;
-        let mut nonzero = Vec::with_capacity(end - start);
-        let mut nonzero_idx = Vec::with_capacity(end - start);
-        for idx in start..end {
-            nonzero.push(snn.x[idx]);
-            nonzero_idx.push(snn.i[idx] as usize);
-        }
+    let mut out = doubles_uninit(ncols);
+    if ncols == 0 {
+        return out;
+    }
+    let out_slice = out
+        .as_robj_mut()
+        .as_real_slice_mut()
+        .expect("numeric output");
 
-        let order = sort_indexes(&nonzero);
-        let mut n_i = n as usize;
-        if n_i > order.len() {
-            n_i = order.len();
-        }
+    let chunk_size = (ncols / (rayon::current_num_threads() * 4).max(1)).max(16);
+    out_slice
+        .par_chunks_mut(chunk_size)
+        .enumerate()
+        .for_each(|(chunk_idx, out_chunk)| {
+            let col_start = chunk_idx * chunk_size;
+            let mut order: Vec<usize> = Vec::new();
+            let mut dists: Vec<f64> = Vec::new();
+            let mut col_row: Vec<f64> = vec![0.0; mat_ncols];
 
-        let mut dists = Vec::new();
-        for &ord in &order {
-            let cell = nonzero_idx[ord];
-            if dists.len() < n_i || nonzero[ord] == nonzero[order[n_i - 1]] {
-                let mut res = row_euclidean_dist(&mat_arr, cell, col);
-                if nearest_dist[col] > 0.0 {
-                    res -= nearest_dist[col];
-                    if res < 0.0 {
-                        res = 0.0;
+            for (offset, dst) in out_chunk.iter_mut().enumerate() {
+                let col = col_start + offset;
+                let start = snn.p[col] as usize;
+                let end = snn.p[col + 1] as usize;
+                let len = end - start;
+                if len == 0 || n_req == 0 {
+                    *dst = 0.0;
+                    continue;
+                }
+                let x_col = &snn.x[start..end];
+                let i_col = &snn.i[start..end];
+
+                order.clear();
+                order.extend(0..len);
+                order.sort_by(|&a, &b| {
+                    x_col[a]
+                        .partial_cmp(&x_col[b])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+
+                let n_i = n_req.min(len);
+                let threshold = x_col[order[n_i - 1]];
+
+                for f in 0..mat_ncols {
+                    col_row[f] = unsafe { *mat_data.get_unchecked(f * mat_nrows + col) };
+                }
+
+                let nd = nearest_dist[col];
+                dists.clear();
+                for &ord in &order {
+                    if dists.len() < n_i || x_col[ord] == threshold {
+                        let cell = i_col[ord] as usize;
+                        let mut sum_sq = 0.0;
+                        for f in 0..mat_ncols {
+                            let d =
+                                unsafe { *mat_data.get_unchecked(f * mat_nrows + cell) } - col_row[f];
+                            sum_sq += d * d;
+                        }
+                        let mut res = sum_sq.sqrt();
+                        if nd > 0.0 {
+                            res -= nd;
+                            if res < 0.0 {
+                                res = 0.0;
+                            }
+                        }
+                        dists.push(res);
+                    } else {
+                        break;
                     }
                 }
-                dists.push(res);
-            } else {
-                break;
+
+                *dst = if dists.len() > n_i {
+                    dists.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+                    dists[..n_i].iter().sum::<f64>() / n_i as f64
+                } else if dists.is_empty() {
+                    0.0
+                } else {
+                    dists.iter().sum::<f64>() / dists.len() as f64
+                };
             }
-        }
+        });
 
-        let avg_dist = if dists.len() > n_i {
-            dists.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-            dists[..n_i].iter().sum::<f64>() / n_i as f64
-        } else if dists.is_empty() {
-            0.0
-        } else {
-            dists.iter().sum::<f64>() / dists.len() as f64
-        };
-
-        results.push(avg_dist);
-    }
-
-    Doubles::from_values(results)
+    out
 }
 
 #[cfg(test)]

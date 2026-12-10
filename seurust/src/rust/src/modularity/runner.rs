@@ -1,7 +1,7 @@
 use super::clustering::Clustering;
 use super::java_random::JavaRandom;
 use super::network::{network_from_snn_csc, read_input_file, Network};
-use super::vos::VOSClusteringTechnique;
+use super::vos::{LocalMovingScratch, VOSClusteringTechnique};
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -13,23 +13,23 @@ fn run_single_start(
     random: &mut JavaRandom,
 ) -> (Clustering, f64) {
     let mut vos = VOSClusteringTechnique::new(Arc::clone(network), resolution2);
+    let mut scratch = LocalMovingScratch::new(network.n_nodes as usize);
     let mut j = 0;
     let mut update = true;
-    let mut modularity = 0.0;
 
     while j < n_iterations && update {
         match algorithm {
-            1 => update = vos.run_louvain_algorithm(random),
+            1 => update = vos.run_louvain_with_scratch(random, &mut scratch),
             2 => update = vos.run_louvain_algorithm_with_multilevel_refinement(random),
             3 => {
-                vos.run_smart_local_moving_algorithm(random);
+                vos.run_smart_local_moving_with_scratch(random, &mut scratch);
             }
             _ => {}
         }
         j += 1;
-        modularity = vos.calc_quality_function();
     }
 
+    let modularity = vos.calc_quality_function();
     (vos.clustering, modularity)
 }
 

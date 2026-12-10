@@ -373,13 +373,12 @@ FastSparseRowScaleWithKnownStats <- function(mat, mu, sigma, scale = TRUE, cente
 #' @export
 RunUMISampling <- function(data, sample_val, upsample = FALSE, display_progress = TRUE) {
   s <- CscSlots(mat = data)
-  out <- run_umi_sampling(
+  run_umi_sampling(
     x = s$x, i = s$i, p = s$p,
     nrows = s$nrows, ncols = s$ncols,
     sample_val = sample_val, upsample = upsample,
     `_display_progress` = display_progress
   )
-  CscFromList(out)
 }
 
 #' Downsample UMIs per cell
@@ -390,13 +389,12 @@ RunUMISampling <- function(data, sample_val, upsample = FALSE, display_progress 
 #' @export
 RunUMISamplingPerCell <- function(data, sample_val, upsample = FALSE, display_progress = TRUE) {
   s <- CscSlots(mat = data)
-  out <- run_umi_sampling_per_cell(
+  run_umi_sampling_per_cell(
     x = s$x, i = s$i, p = s$p,
     nrows = s$nrows, ncols = s$ncols,
     sample_val = as.double(x = sample_val), upsample = upsample,
     `_display_progress` = display_progress
   )
-  CscFromList(out)
 }
 
 #' Build a shared nearest-neighbor (SNN) graph

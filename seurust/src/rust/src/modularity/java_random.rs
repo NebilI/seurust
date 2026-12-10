@@ -37,13 +37,55 @@ impl JavaRandom {
     }
 }
 
-pub fn generate_random_permutation(n_elements: i32, random: &mut JavaRandom) -> Vec<i32> {
-    let mut permutation: Vec<i32> = (0..n_elements).collect();
-    for i in 0..n_elements {
-        let j = random.next_int(n_elements);
-        let k = permutation[i as usize];
-        permutation[i as usize] = permutation[j as usize];
-        permutation[j as usize] = k;
+pub fn fill_random_permutation(n_elements: i32, random: &mut JavaRandom, out: &mut [i32]) {
+    let n = n_elements as usize;
+    debug_assert_eq!(out.len(), n);
+    for i in 0..n {
+        unsafe { *out.get_unchecked_mut(i) = i as i32 };
     }
+    if n <= 1 {
+        return;
+    }
+    // Fast-path Barrett/exact modulo for non-power-of-two n: bit-identical to JavaRandom::next_int.
+    if (n_elements & -n_elements) == n_elements {
+        let n_u64 = n_elements as u64;
+        for i in 0..n {
+            let j = ((n_u64 * random.next(31) as u64) >> 31) as usize;
+            unsafe {
+                let a = *out.get_unchecked(i);
+                let b = *out.get_unchecked(j);
+                *out.get_unchecked_mut(i) = b;
+                *out.get_unchecked_mut(j) = a;
+            }
+        }
+    } else {
+        let n_u64 = n_elements as u64;
+        let recip = ((1u64 << 63) / n_u64) + 1;
+        for i in 0..n {
+            let j = loop {
+                let bits = random.next(31);
+                let q = (((bits as u64 as u128) * (recip as u128)) >> 63) as u64;
+                let mut val = (bits as u64) - q * n_u64;
+                if val >= n_u64 {
+                    val -= n_u64;
+                }
+                let val_i32 = val as i32;
+                if bits - val_i32 + (n_elements - 1) >= 0 {
+                    break val_i32 as usize;
+                }
+            };
+            unsafe {
+                let a = *out.get_unchecked(i);
+                let b = *out.get_unchecked(j);
+                *out.get_unchecked_mut(i) = b;
+                *out.get_unchecked_mut(j) = a;
+            }
+        }
+    }
+}
+
+pub fn generate_random_permutation(n_elements: i32, random: &mut JavaRandom) -> Vec<i32> {
+    let mut permutation = vec![0i32; n_elements as usize];
+    fill_random_permutation(n_elements, random, &mut permutation);
     permutation
 }

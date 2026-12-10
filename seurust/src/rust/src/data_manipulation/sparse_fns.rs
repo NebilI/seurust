@@ -2,7 +2,9 @@ use crate::sparse::{build_dgcmatrix, rmatrix_with_data, CscSlots, CscView, CsrVi
 use crate::utils::par_col_chunk_map;
 use extendr_api::prelude::*;
 use extendr_api::GetSexp;
-use extendr_ffi::Rf_runif;
+extern "C" {
+    fn unif_rand() -> f64;
+}
 use rayon::prelude::*;
 use std::collections::HashMap;
 
@@ -38,8 +40,9 @@ pub fn log_norm_impl(x_in: &[f64], x_out: &mut [f64], p: &[i32], ncols: usize, s
             std::slice::from_raw_parts_mut((out_addr as *mut f64).add(start), end - start)
         };
         let sum: f64 = src.iter().sum();
+        let factor = scale / sum;
         for (dest, &value) in dst.iter_mut().zip(src) {
-            *dest = log1p(value / sum * scale);
+            *dest = log1p(value * factor);
         }
     });
 }
@@ -61,30 +64,97 @@ pub fn log_norm_owned_impl(mat: &mut CscSlots, scale_factor: i32, _display_progr
     log_norm_in_place(&mut mat.x, &mat.p, ncols, scale_factor);
 }
 
-pub fn run_umi_sampling_impl(mut mat: CscSlots, sample_val: i32, upsample: bool) -> CscSlots {
-    let col_sums = mat.col_sums();
-    let target = sample_val as f64;
-    let ncols = mat.ncols as usize;
-
-    for col in 0..ncols {
-        let col_sum = col_sums[col];
-        if upsample || col_sum > target {
-            for idx in mat.p[col] as usize..mat.p[col + 1] as usize {
-                let mut entry = mat.x[idx] * target / col_sum;
-                let frac = entry.fract();
-                if frac != 0.0 {
-                    let rn = unsafe { Rf_runif(0.0, 1.0) };
-                    entry = if frac <= rn {
-                        entry.floor()
-                    } else {
-                        entry.ceil()
-                    };
-                }
-                mat.x[idx] = entry;
-            }
+#[inline(always)]
+fn sample_unit_open() -> f64 {
+    // Bit-identical to R's Rf_runif(0.0, 1.0) without NaN/bounds check overhead.
+    loop {
+        let u = unsafe { unif_rand() };
+        if u > 0.0 && u < 1.0 {
+            return u;
         }
     }
+}
 
+pub fn run_umi_sampling_into(
+    view: CscView<'_>,
+    x_out: &mut [f64],
+    sample_val: i32,
+    upsample: bool,
+) {
+    debug_assert_eq!(view.x.len(), x_out.len());
+    let target = sample_val as f64;
+    let ncols = view.ncols as usize;
+
+    for col in 0..ncols {
+        let start = view.p[col] as usize;
+        let end = view.p[col + 1] as usize;
+        let src = &view.x[start..end];
+        let dst = &mut x_out[start..end];
+        let mut col_sum = 0.0;
+        for &v in src {
+            col_sum += v;
+        }
+        if upsample || col_sum > target {
+            let scale = target / col_sum;
+            for (d, &val) in dst.iter_mut().zip(src) {
+                let entry = val * scale;
+                let floor = entry.floor();
+                let frac = entry - floor;
+                *d = if frac != 0.0 {
+                    let rn = sample_unit_open();
+                    if frac <= rn { floor } else { floor + 1.0 }
+                } else {
+                    entry
+                };
+            }
+        } else {
+            dst.copy_from_slice(src);
+        }
+    }
+}
+
+pub fn run_umi_sampling_per_cell_into(
+    view: CscView<'_>,
+    x_out: &mut [f64],
+    sample_val: &[f64],
+    upsample: bool,
+) {
+    debug_assert_eq!(view.x.len(), x_out.len());
+    let ncols = view.ncols as usize;
+
+    for col in 0..ncols {
+        let start = view.p[col] as usize;
+        let end = view.p[col + 1] as usize;
+        let src = &view.x[start..end];
+        let dst = &mut x_out[start..end];
+        let mut col_sum = 0.0;
+        for &v in src {
+            col_sum += v;
+        }
+        let target = sample_val[col];
+        if upsample || col_sum > target {
+            let scale = target / col_sum;
+            for (d, &val) in dst.iter_mut().zip(src) {
+                let entry = val * scale;
+                let floor = entry.floor();
+                let frac = entry - floor;
+                *d = if frac != 0.0 {
+                    let rn = sample_unit_open();
+                    if frac <= rn { floor } else { floor + 1.0 }
+                } else {
+                    entry
+                };
+            }
+        } else {
+            dst.copy_from_slice(src);
+        }
+    }
+}
+
+pub fn run_umi_sampling_impl(mut mat: CscSlots, sample_val: i32, upsample: bool) -> CscSlots {
+    let mut x_out = vec![0.0; mat.x.len()];
+    run_umi_sampling_into(mat.as_view(), &mut x_out, sample_val, upsample);
+    mat.x = x_out;
     mat
 }
 
@@ -93,29 +163,9 @@ pub fn run_umi_sampling_per_cell_impl(
     sample_val: &[f64],
     upsample: bool,
 ) -> CscSlots {
-    let col_sums = mat.col_sums();
-    let ncols = mat.ncols as usize;
-
-    for col in 0..ncols {
-        let col_sum = col_sums[col];
-        let target = sample_val[col];
-        if upsample || col_sum > target {
-            for idx in mat.p[col] as usize..mat.p[col + 1] as usize {
-                let mut entry = mat.x[idx] * target / col_sum;
-                let frac = entry.fract();
-                if frac != 0.0 {
-                    let rn = unsafe { Rf_runif(0.0, 1.0) };
-                    entry = if frac <= rn {
-                        entry.floor()
-                    } else {
-                        entry.ceil()
-                    };
-                }
-                mat.x[idx] = entry;
-            }
-        }
-    }
-
+    let mut x_out = vec![0.0; mat.x.len()];
+    run_umi_sampling_per_cell_into(mat.as_view(), &mut x_out, sample_val, upsample);
+    mat.x = x_out;
     mat
 }
 
@@ -291,28 +341,42 @@ pub fn fast_sparse_row_scale_impl(
 ) -> RMatrix<f64> {
     let n_genes = view.nrows as usize;
     let n_cells = view.ncols as usize;
-    let (n_sel, selected) = feature_row_map(n_genes, features);
-    let mut gmap = vec![-1i32; n_genes];
-    for (out_row, &src) in selected.iter().enumerate() {
-        if src >= 0 {
-            let src = src as usize;
-            if src < n_genes {
-                gmap[src] = out_row as i32;
+    let all_features = features.is_empty();
+    let (n_sel, gmap) = if all_features {
+        (n_genes, Vec::new())
+    } else {
+        let mut map = vec![-1i32; n_genes];
+        for (out_row, &src) in features.iter().enumerate() {
+            if src >= 0 {
+                let src = src as usize;
+                if src < n_genes {
+                    map[src] = out_row as i32;
+                }
             }
         }
-    }
+        (features.len(), map)
+    };
 
-    let mut row_sum = vec![0.0; n_sel];
-    let mut row_sq_sum = vec![0.0; n_sel];
-    for idx in 0..view.x.len() {
-        let mapped = gmap[view.i[idx] as usize];
-        if mapped >= 0 {
-            let row = mapped as usize;
-            let value = view.x[idx];
-            row_sum[row] += value;
-            row_sq_sum[row] += value * value;
+    let accs = par_col_chunk_map(view.p, n_cells, |c0, c1| {
+        let mut acc = vec![[0.0f64; 2]; n_sel];
+        if all_features {
+            scan_chunk_rows(&view, c0, c1, |row, value| unsafe {
+                let slot = acc.get_unchecked_mut(row);
+                slot[0] += value;
+                slot[1] += value * value;
+            });
+        } else {
+            scan_chunk_rows(&view, c0, c1, |src, value| {
+                let mapped = unsafe { *gmap.get_unchecked(src) };
+                if mapped >= 0 {
+                    let slot = unsafe { acc.get_unchecked_mut(mapped as usize) };
+                    slot[0] += value;
+                    slot[1] += value * value;
+                }
+            });
         }
-    }
+        acc
+    });
 
     let clip = scale_max.is_finite();
     let mut mu = vec![0.0; n_sel];
@@ -320,20 +384,23 @@ pub fn fast_sparse_row_scale_impl(
     let mut zero_value = vec![0.0; n_sel];
     let mut valid = vec![false; n_sel];
     let cols_d = n_cells as f64;
+    let denom = (n_cells.max(2) - 1) as f64;
     for row in 0..n_sel {
-        let mean = if n_cells == 0 {
-            0.0
-        } else {
-            row_sum[row] / cols_d
-        };
+        let mut sum = 0.0;
+        let mut sq_sum = 0.0;
+        for acc in &accs {
+            sum += acc[row][0];
+            sq_sum += acc[row][1];
+        }
+        let mean = if n_cells == 0 { 0.0 } else { sum / cols_d };
         mu[row] = if center { mean } else { 0.0 };
         let sigma = if scale {
             let variance_numerator = if center {
-                row_sq_sum[row] - (row_sum[row] * row_sum[row] / cols_d)
+                sq_sum - (sum * sum / cols_d)
             } else {
-                row_sq_sum[row]
+                sq_sum
             };
-            (variance_numerator / (n_cells.max(2) - 1) as f64).sqrt()
+            (variance_numerator / denom).sqrt()
         } else {
             1.0
         };
@@ -348,21 +415,54 @@ pub fn fast_sparse_row_scale_impl(
         }
     }
 
+    let cols_per_chunk = (n_cells / (rayon::current_num_threads() * 4).max(1)).max(16);
     rmatrix_with_data(n_sel, n_cells, |data| {
-        data.par_chunks_mut(n_sel.max(1))
+        if n_sel == 0 || n_cells == 0 {
+            return;
+        }
+        data.par_chunks_mut(n_sel * cols_per_chunk)
             .enumerate()
-            .for_each(|(col, out_col)| {
-                out_col.copy_from_slice(&zero_value);
-                for ptr in view.p[col] as usize..view.p[col + 1] as usize {
-                    let mapped = gmap[view.i[ptr] as usize];
-                    if mapped >= 0 {
-                        let row = mapped as usize;
-                        if valid[row] {
-                            let mut value = (view.x[ptr] - mu[row]) * inv_sigma[row];
-                            if clip {
-                                value = scale_clip(value, scale_max);
+            .for_each(|(chunk_idx, chunk)| {
+                let col_start = chunk_idx * cols_per_chunk;
+                let chunk_cols = chunk.len() / n_sel;
+                for offset in 0..chunk_cols {
+                    let col = col_start + offset;
+                    let out_col = &mut chunk[offset * n_sel..(offset + 1) * n_sel];
+                    out_col.copy_from_slice(&zero_value);
+                    let p0 = view.p[col] as usize;
+                    let p1 = view.p[col + 1] as usize;
+                    if all_features {
+                        for ptr in p0..p1 {
+                            let row = unsafe { *view.i.get_unchecked(ptr) as usize };
+                            if unsafe { *valid.get_unchecked(row) } {
+                                let mut value = (unsafe { *view.x.get_unchecked(ptr) }
+                                    - unsafe { *mu.get_unchecked(row) })
+                                    * unsafe { *inv_sigma.get_unchecked(row) };
+                                if clip {
+                                    value = scale_clip(value, scale_max);
+                                }
+                                unsafe {
+                                    *out_col.get_unchecked_mut(row) = value;
+                                }
                             }
-                            out_col[row] = value;
+                        }
+                    } else {
+                        for ptr in p0..p1 {
+                            let mapped = unsafe { *gmap.get_unchecked(*view.i.get_unchecked(ptr) as usize) };
+                            if mapped >= 0 {
+                                let row = mapped as usize;
+                                if unsafe { *valid.get_unchecked(row) } {
+                                    let mut value = (unsafe { *view.x.get_unchecked(ptr) }
+                                        - unsafe { *mu.get_unchecked(row) })
+                                        * unsafe { *inv_sigma.get_unchecked(row) };
+                                    if clip {
+                                        value = scale_clip(value, scale_max);
+                                    }
+                                    unsafe {
+                                        *out_col.get_unchecked_mut(row) = value;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -392,15 +492,31 @@ pub fn fast_sparse_row_scale_with_known_stats_impl(
         zero_value[gene] = scale_clip((0.0 - mean) * inv_sdev[gene], scale_max);
     }
 
+    let cols_per_chunk = (n_cells / (rayon::current_num_threads() * 4).max(1)).max(16);
     rmatrix_with_data(n_genes, n_cells, |data| {
-        data.par_chunks_mut(n_genes.max(1))
+        if n_genes == 0 || n_cells == 0 {
+            return;
+        }
+        data.par_chunks_mut(n_genes * cols_per_chunk)
             .enumerate()
-            .for_each(|(col, out_col)| {
-                out_col.copy_from_slice(&zero_value);
-                for ptr in view.p[col] as usize..view.p[col + 1] as usize {
-                    let row = view.i[ptr] as usize;
-                    out_col[row] =
-                        scale_clip((view.x[ptr] - col_mean[row]) * inv_sdev[row], scale_max);
+            .for_each(|(chunk_idx, chunk)| {
+                let col_start = chunk_idx * cols_per_chunk;
+                let chunk_cols = chunk.len() / n_genes;
+                for offset in 0..chunk_cols {
+                    let col = col_start + offset;
+                    let out_col = &mut chunk[offset * n_genes..(offset + 1) * n_genes];
+                    out_col.copy_from_slice(&zero_value);
+                    let p0 = view.p[col] as usize;
+                    let p1 = view.p[col + 1] as usize;
+                    for ptr in p0..p1 {
+                        let row = unsafe { *view.i.get_unchecked(ptr) as usize };
+                        let val = (unsafe { *view.x.get_unchecked(ptr) }
+                            - unsafe { *col_mean.get_unchecked(row) })
+                            * unsafe { *inv_sdev.get_unchecked(row) };
+                        unsafe {
+                            *out_col.get_unchecked_mut(row) = scale_clip(val, scale_max);
+                        }
+                    }
                 }
             });
     })
@@ -524,53 +640,77 @@ pub fn sparse_row_var2_impl(view: CscView<'_>, mu: &[f64], _display_progress: bo
     let n_cells = view.ncols as usize;
     let denom = (n_cells as f64) - 1.0;
 
-    let (sums, nnz_rows) = {
-        let accs = par_col_chunk_map(view.p, n_cells, |c0, c1| {
-            let mut sums = vec![0.0; n_genes];
-            let mut nnz = vec![0usize; n_genes];
-            scan_chunk_rows(&view, c0, c1, |row, val| {
-                nnz[row] += 1;
-                let diff = val - mu[row];
-                sums[row] += diff * diff;
-            });
-            (sums, nnz)
+    let accs = par_col_chunk_map(view.p, n_cells, |c0, c1| {
+        let mut acc = vec![[0.0f64; 2]; n_genes];
+        scan_chunk_rows(&view, c0, c1, |row, val| unsafe {
+            let diff = val - *mu.get_unchecked(row);
+            let slot = acc.get_unchecked_mut(row);
+            slot[0] += diff * diff;
+            slot[1] += 1.0;
         });
-        reduce_f64_usize_rows(&accs, n_genes)
-    };
+        acc
+    });
 
-    let all_vars: Vec<f64> = (0..n_genes)
-        .map(|gene_idx| {
-            let n_zero = n_cells - nnz_rows[gene_idx];
+    let mut out = crate::sparse::doubles_uninit(n_genes);
+    if n_genes > 0 {
+        let dst = out
+            .as_robj_mut()
+            .as_real_slice_mut()
+            .expect("numeric output");
+        for gene_idx in 0..n_genes {
+            let mut sum = 0.0;
+            let mut nnz = 0.0;
+            for acc in &accs {
+                sum += acc[gene_idx][0];
+                nnz += acc[gene_idx][1];
+            }
+            let n_zero = (n_cells as f64) - nnz;
             let mu_i = mu[gene_idx];
-            (sums[gene_idx] + mu_i * mu_i * n_zero as f64) / denom
-        })
-        .collect();
-
-    Doubles::from_values(all_vars)
+            dst[gene_idx] = (sum + mu_i * mu_i * n_zero) / denom;
+        }
+    }
+    out
 }
 
 fn sparse_row_var_std_values(view: &CscView<'_>, mu: &[f64], sd: &[f64], vmax: f64) -> Vec<f64> {
     let n_genes = view.nrows as usize;
     let n_cells = view.ncols as usize;
     let denom = n_cells as f64 - 1.0;
-    // sd == 0 matches the C++ `continue`: the row stays 0 and is not standardized.
-    let (sums, nnz_rows) = par_row_sums_and_counts(view, &|row, val, sum, count| {
-        if sd[row] == 0.0 {
-            return;
-        }
-        *count += 1;
-        let standardized = ((val - mu[row]) / sd[row]).min(vmax);
-        *sum += standardized * standardized;
+    let inv_sd: Vec<f64> = sd
+        .iter()
+        .map(|&s| if s == 0.0 { 0.0 } else { 1.0 / s })
+        .collect();
+
+    let accs = par_col_chunk_map(view.p, n_cells, |c0, c1| {
+        let mut acc = vec![[0.0f64; 2]; n_genes];
+        scan_chunk_rows(view, c0, c1, |row, val| unsafe {
+            let inv = *inv_sd.get_unchecked(row);
+            if inv == 0.0 {
+                return;
+            }
+            let standardized = ((val - *mu.get_unchecked(row)) * inv).min(vmax);
+            let slot = acc.get_unchecked_mut(row);
+            slot[0] += standardized * standardized;
+            slot[1] += 1.0;
+        });
+        acc
     });
 
     (0..n_genes)
         .map(|gene| {
-            if sd[gene] == 0.0 {
+            let inv = inv_sd[gene];
+            if inv == 0.0 {
                 return 0.0;
             }
-            let n_zero = n_cells - nnz_rows[gene];
-            let zero = (0.0 - mu[gene]) / sd[gene];
-            (sums[gene] + zero * zero * n_zero as f64) / denom
+            let mut sum = 0.0;
+            let mut nnz = 0.0;
+            for acc in &accs {
+                sum += acc[gene][0];
+                nnz += acc[gene][1];
+            }
+            let n_zero = (n_cells as f64) - nnz;
+            let zero = (0.0 - mu[gene]) * inv;
+            (sum + zero * zero * n_zero) / denom
         })
         .collect()
 }
@@ -589,20 +729,29 @@ fn fast_log_vmr_values(view: &CscView<'_>) -> Vec<f64> {
     let nrows = view.nrows as usize;
     let ncols = view.ncols as usize;
     let ncols_f = ncols as f64;
-    let (sums, nnz) = par_row_sums_and_counts(view, &|_, val, sum, count| {
-        *count += 1;
-        *sum += expm1(val);
-    });
-    let rm: Vec<f64> = sums.into_iter().map(|sum| sum / ncols_f).collect();
-    let sq = par_row_sums(view, &|row, val, sum| {
-        let diff = expm1(val) - rm[row];
-        *sum += diff * diff;
+    let denom = ncols_f - 1.0;
+    let accs = par_col_chunk_map(view.p, ncols, |c0, c1| {
+        let mut acc = vec![[0.0f64; 2]; nrows];
+        scan_chunk_rows(view, c0, c1, |row, val| unsafe {
+            let e = expm1(val);
+            let slot = acc.get_unchecked_mut(row);
+            slot[0] += e;
+            slot[1] += e * e;
+        });
+        acc
     });
 
     (0..nrows)
         .map(|row| {
-            let v = (sq[row] + (ncols - nnz[row]) as f64 * rm[row] * rm[row]) / (ncols_f - 1.0);
-            (v / rm[row]).ln()
+            let mut sum = 0.0;
+            let mut sumsq = 0.0;
+            for acc in &accs {
+                sum += acc[row][0];
+                sumsq += acc[row][1];
+            }
+            let rm = sum / ncols_f;
+            let v = (sumsq - sum * rm) / denom;
+            (v / rm).ln()
         })
         .collect()
 }
@@ -616,18 +765,26 @@ fn sparse_row_var_values(view: &CscView<'_>) -> Vec<f64> {
     let n_cells = view.ncols as usize;
     let n_cells_f = n_cells as f64;
     let denom = n_cells_f - 1.0;
-    let (sums, nnz) = par_row_sums_and_counts(view, &|_, val, sum, count| {
-        *count += 1;
-        *sum += val;
-    });
-    let rm: Vec<f64> = sums.into_iter().map(|sum| sum / n_cells_f).collect();
-    let sq = par_row_sums(view, &|row, val, sum| {
-        let diff = val - rm[row];
-        *sum += diff * diff;
+    let accs = par_col_chunk_map(view.p, n_cells, |c0, c1| {
+        let mut acc = vec![[0.0f64; 2]; n_genes];
+        scan_chunk_rows(view, c0, c1, |row, val| unsafe {
+            let slot = acc.get_unchecked_mut(row);
+            slot[0] += val;
+            slot[1] += val * val;
+        });
+        acc
     });
 
     (0..n_genes)
-        .map(|row| (sq[row] + (n_cells - nnz[row]) as f64 * rm[row] * rm[row]) / denom)
+        .map(|row| {
+            let mut sum = 0.0;
+            let mut sumsq = 0.0;
+            for acc in &accs {
+                sum += acc[row][0];
+                sumsq += acc[row][1];
+            }
+            ((sumsq - (sum * sum / n_cells_f)) / denom).max(0.0)
+        })
         .collect()
 }
 
@@ -690,28 +847,11 @@ pub fn sparse_row_mean_var_impl(view: CscView<'_>) -> (Vec<f64>, Vec<f64>) {
     (means, vars)
 }
 
-/// Two-pass mean/variance including explicit zeros (Seurat 5.6 `SparseRowMeanVarLegacy`).
+/// One-pass mean/variance matching `SparseRowMeanVarLegacy` (Seurat 5.6).
+/// Since explicit zeros contribute `(0 - mean)^2 = mean^2` just like implicit zeros,
+/// `sum((x_i - mean)^2) + (n_cells - nnz) * mean^2 == sum(x_i^2) - n_cells * mean^2`.
 pub fn sparse_row_mean_var_legacy_impl(view: CscView<'_>) -> (Vec<f64>, Vec<f64>) {
-    let n_genes = view.nrows as usize;
-    let n_cells = view.ncols as usize;
-    let cols_d = n_cells as f64;
-    let denom = (n_cells.max(2) - 1) as f64;
-    let (sums, nnz) = par_row_sums_and_counts(&view, &|_, val, sum, count| {
-        *count += 1;
-        *sum += val;
-    });
-    let means: Vec<f64> = sums
-        .iter()
-        .map(|sum| if n_cells == 0 { 0.0 } else { sum / cols_d })
-        .collect();
-    let sq = par_row_sums(&view, &|row, val, sum| {
-        let diff = val - means[row];
-        *sum += diff * diff;
-    });
-    let vars: Vec<f64> = (0..n_genes)
-        .map(|row| (sq[row] + (n_cells - nnz[row]) as f64 * means[row] * means[row]) / denom)
-        .collect();
-    (means, vars)
+    sparse_row_mean_var_impl(view)
 }
 
 /// Clipped standardized variances for a 0-based row subset (`SparseRowVarStdLegacyRows`).
@@ -859,38 +999,110 @@ fn fill_neighbor_matrices(
     Ok(())
 }
 
+fn graph_to_neighbor_from_view(
+    view: CscView<'_>,
+) -> Result<(usize, usize, Vec<(i32, f64)>), String> {
+    let nrows = view.nrows as usize;
+    let ncols = view.ncols as usize;
+    if nrows == 0 {
+        return Ok((0, 0, Vec::new()));
+    }
+
+    let mut row_counts = vec![0usize; nrows];
+    for &r in view.i {
+        row_counts[r as usize] += 1;
+    }
+    let n_neighbors = row_counts[0];
+    for (k, &c) in row_counts.iter().enumerate() {
+        if c != n_neighbors {
+            return Err(format!(
+                "GraphToNeighborHelper requires every row to have the same number of neighbors; row {} has {}, expected {}",
+                k + 1,
+                c,
+                n_neighbors
+            ));
+        }
+    }
+    if n_neighbors == 0 {
+        return Ok((nrows, 0, Vec::new()));
+    }
+
+    let mut row_entries = vec![(0i32, 0.0f64); nrows * n_neighbors];
+    let mut row_next: Vec<usize> = (0..nrows).map(|r| r * n_neighbors).collect();
+    for col in 0..ncols {
+        let start = view.p[col] as usize;
+        let end = view.p[col + 1] as usize;
+        let col_i32 = (col + 1) as i32;
+        for idx in start..end {
+            let row = unsafe { *view.i.get_unchecked(idx) as usize };
+            let pos = unsafe {
+                let p = row_next.get_unchecked_mut(row);
+                let cur = *p;
+                *p = cur + 1;
+                cur
+            };
+            unsafe {
+                *row_entries.get_unchecked_mut(pos) = (col_i32, *view.x.get_unchecked(idx));
+            }
+        }
+    }
+
+    // Stable sort preserves ascending column order on distance ties.
+    row_entries
+        .par_chunks_mut(n_neighbors)
+        .for_each(|row| {
+            row.sort_by(|a, b| {
+                a.1.partial_cmp(&b.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        });
+
+    Ok((nrows, n_neighbors, row_entries))
+}
+
 /// Per-row neighbor lists of a graph (cells x cells), ordered by increasing
 /// distance. Row `k` of the outputs holds the 1-based column indices and
 /// values of row `k` of `mat`, as in Seurat's `GraphToNeighborHelper`.
 pub fn graph_to_neighbor_lists(mat: &CscSlots) -> Result<(usize, Vec<f64>, Vec<f64>), String> {
-    let csr = mat.to_cs_mat().to_csr();
-    let nrows = csr.rows();
-    let n_neighbors = csr
-        .outer_iterator()
-        .next()
-        .map(|row| row.nnz())
-        .unwrap_or(0);
-
+    let (nrows, n_neighbors, row_entries) = graph_to_neighbor_from_view(mat.as_view())?;
     let mut nn_idx = vec![0.0; nrows * n_neighbors];
     let mut nn_dist = vec![0.0; nrows * n_neighbors];
-    fill_neighbor_matrices(&csr, n_neighbors, &mut nn_idx, &mut nn_dist)?;
+    for row in 0..nrows {
+        let base = row * n_neighbors;
+        for j in 0..n_neighbors {
+            let (col_1based, dist) = row_entries[base + j];
+            nn_idx[row + j * nrows] = col_1based as f64;
+            nn_dist[row + j * nrows] = dist;
+        }
+    }
     Ok((n_neighbors, nn_idx, nn_dist))
 }
 
-pub fn graph_to_neighbor_helper_impl(mat: CscSlots) -> extendr_api::Result<Robj> {
-    let csr = mat.to_cs_mat().to_csr();
-    let nrows = csr.rows();
-    let n_neighbors = csr
-        .outer_iterator()
-        .next()
-        .map(|row| row.nnz())
-        .unwrap_or(0);
-    let mut nn_idx = RMatrix::<f64>::new(nrows, n_neighbors);
-    let mut nn_dist = RMatrix::<f64>::new(nrows, n_neighbors);
-    if nrows > 0 && n_neighbors > 0 {
-        fill_neighbor_matrices(&csr, n_neighbors, nn_idx.data_mut(), nn_dist.data_mut())
-            .map_err(extendr_api::Error::Other)?;
-    }
+pub fn graph_to_neighbor_helper_impl(view: CscView<'_>) -> extendr_api::Result<Robj> {
+    let (nrows, n_neighbors, row_entries) =
+        graph_to_neighbor_from_view(view).map_err(extendr_api::Error::Other)?;
+    let nn_idx = rmatrix_with_data(nrows, n_neighbors, |idx_s| {
+        for j in 0..n_neighbors {
+            let col_off = j * nrows;
+            for row in 0..nrows {
+                let col_1based = unsafe { row_entries.get_unchecked(row * n_neighbors + j).0 };
+                unsafe {
+                    *idx_s.get_unchecked_mut(col_off + row) = col_1based as f64;
+                }
+            }
+        }
+    });
+    let nn_dist = rmatrix_with_data(nrows, n_neighbors, |dist_s| {
+        for j in 0..n_neighbors {
+            let col_off = j * nrows;
+            for row in 0..nrows {
+                let dist = unsafe { row_entries.get_unchecked(row * n_neighbors + j).1 };
+                unsafe {
+                    *dist_s.get_unchecked_mut(col_off + row) = dist;
+                }
+            }
+        }
+    });
 
     Ok(Robj::from(List::from_values([
         Robj::from(nn_idx),
