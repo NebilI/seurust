@@ -2,32 +2,85 @@ use crate::sparse::rmatrix_with_data;
 use extendr_api::prelude::*;
 use rayon::prelude::*;
 
+#[inline]
+fn standardize_column(col: &[f64], out_col: &mut [f64]) {
+    let nrows = col.len();
+    if nrows == 0 {
+        return;
+    }
+    let mut s0 = 0.0;
+    let mut s1 = 0.0;
+    let mut s2 = 0.0;
+    let mut s3 = 0.0;
+    let mut chunks = col.chunks_exact(4);
+    for c in chunks.by_ref() {
+        s0 += c[0];
+        s1 += c[1];
+        s2 += c[2];
+        s3 += c[3];
+    }
+    let mut rem = 0.0;
+    for &v in chunks.remainder() {
+        rem += v;
+    }
+    let col_mean = ((s0 + s1) + (s2 + s3) + rem) / nrows as f64;
+
+    let mut q0 = 0.0;
+    let mut q1 = 0.0;
+    let mut q2 = 0.0;
+    let mut q3 = 0.0;
+    let mut chunks = col.chunks_exact(4);
+    for c in chunks.by_ref() {
+        let d0 = c[0] - col_mean;
+        let d1 = c[1] - col_mean;
+        let d2 = c[2] - col_mean;
+        let d3 = c[3] - col_mean;
+        q0 += d0 * d0;
+        q1 += d1 * d1;
+        q2 += d2 * d2;
+        q3 += d3 * d3;
+    }
+    let mut qrem = 0.0;
+    for &v in chunks.remainder() {
+        let d = v - col_mean;
+        qrem += d * d;
+    }
+    let col_sdev = (((q0 + q1) + (q2 + q3) + qrem) / (nrows as f64 - 1.0)).sqrt();
+    let inv_sdev = 1.0 / col_sdev;
+    for (dest, &v) in out_col.iter_mut().zip(col) {
+        *dest = (v - col_mean) * inv_sdev;
+    }
+}
+
 pub fn standardize_impl(mat: &RMatrix<f64>, _display_progress: bool) -> RMatrix<f64> {
     let nrows = mat.nrows();
     let ncols = mat.ncols();
     let values = mat.data();
     rmatrix_with_data(nrows, ncols, |out| {
-        out.par_chunks_mut(nrows.max(1))
-            .enumerate()
-            .for_each(|(c, out_col)| {
+        if nrows == 0 || ncols == 0 {
+            return;
+        }
+        if nrows * ncols < 32_768 || ncols < 2 {
+            for c in 0..ncols {
                 let start = c * nrows;
-                let col = &values[start..start + nrows];
-                let col_mean = if nrows == 0 {
-                    0.0
-                } else {
-                    col.iter().sum::<f64>() / nrows as f64
-                };
-                let col_sdev = (col
-                    .iter()
-                    .map(|v| {
-                        let d = v - col_mean;
-                        d * d
-                    })
-                    .sum::<f64>()
-                    / (nrows as f64 - 1.0))
-                    .sqrt();
-                for r in 0..nrows {
-                    out_col[r] = (col[r] - col_mean) / col_sdev;
+                standardize_column(&values[start..start + nrows], &mut out[start..start + nrows]);
+            }
+            return;
+        }
+        let n_threads = rayon::current_num_threads().min(ncols).max(1);
+        let cols_per_chunk = ncols.div_ceil(n_threads);
+        out.par_chunks_mut(cols_per_chunk * nrows)
+            .enumerate()
+            .for_each(|(chunk_idx, out_chunk)| {
+                let c0 = chunk_idx * cols_per_chunk;
+                let chunk_cols = out_chunk.len() / nrows;
+                for local_c in 0..chunk_cols {
+                    let start = (c0 + local_c) * nrows;
+                    let out_start = local_c * nrows;
+                    standardize_column(
+                        &values[start..start + nrows],
+                        &mut out_chunk[out_start..out_start + nrows],
+                    );
                 }
             });
     })
@@ -521,5 +574,36 @@ mod tests {
         let centered = column_major_copy(&values, 3, 2, true);
         assert_eq!(centered, vec![-1.0, 0.0, 1.0, -10.0, 0.0, 10.0]);
         assert_eq!(column_major_copy(&values, 3, 2, false), values);
+    }
+
+    #[test]
+    fn standardize_column_matches_two_pass_reference() {
+        for &nrows in &[2usize, 5, 17, 2001] {
+            let col = patterned(nrows, nrows as u64 + 7);
+            let mut got = vec![f64::NAN; nrows];
+            standardize_column(&col, &mut got);
+
+            let mean = col.iter().sum::<f64>() / nrows as f64;
+            let sdev = (col.iter().map(|&v| (v - mean).powi(2)).sum::<f64>()
+                / (nrows as f64 - 1.0))
+                .sqrt();
+            let mut max_abs = 0.0f64;
+            let mut max_rel = 0.0f64;
+            for (&g, &v) in got.iter().zip(&col) {
+                let want = (v - mean) / sdev;
+                let abs_err = (g - want).abs();
+                let rel_err = abs_err / want.abs().max(1e-8);
+                max_abs = max_abs.max(abs_err);
+                max_rel = max_rel.max(rel_err);
+            }
+            assert!(
+                max_abs <= 1e-12,
+                "nrows={nrows}: max_abs={max_abs:.3e} exceeded 1e-12"
+            );
+            assert!(
+                max_rel <= 1e-10,
+                "nrows={nrows}: max_rel={max_rel:.3e} exceeded 1e-10"
+            );
+        }
     }
 }

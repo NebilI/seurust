@@ -91,13 +91,13 @@ LogNorm <- function(data, scale_factor, display_progress = TRUE) {
   if (!inherits(x = data, what = "dgCMatrix")) {
     data <- AsGeneralSparse(mat = data, layout = "CsparseMatrix")
   }
-  s <- CscSlots(mat = data)
-  slot(object = data, name = "x") <- log_norm(
-    x = s$x,
-    i = s$i,
-    p = s$p,
-    nrows = s$nrows,
-    ncols = s$ncols,
+  dims <- data@Dim
+  data@x <- log_norm(
+    x = data@x,
+    i = data@i,
+    p = data@p,
+    nrows = dims[1L],
+    ncols = dims[2L],
     scale_factor = scale_factor,
     display_progress = display_progress
   )

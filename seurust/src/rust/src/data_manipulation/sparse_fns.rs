@@ -23,28 +23,82 @@ fn log_norm_column(values: &mut [f64], scale: f64) {
     }
 }
 
+/// 4-way unrolled sum to hide floating-point addition latency.
+#[inline]
+fn sum_f64_unrolled(vals: &[f64]) -> f64 {
+    let mut s0 = 0.0;
+    let mut s1 = 0.0;
+    let mut s2 = 0.0;
+    let mut s3 = 0.0;
+    let mut chunks = vals.chunks_exact(4);
+    for c in chunks.by_ref() {
+        s0 += c[0];
+        s1 += c[1];
+        s2 += c[2];
+        s3 += c[3];
+    }
+    let mut rem = 0.0;
+    for &v in chunks.remainder() {
+        rem += v;
+    }
+    (s0 + s1) + (s2 + s3) + rem
+}
+
 /// Write `log1p(x / colsum * scale)` for each CSC column into `x_out`.
 ///
-/// Each column is summed and transformed before the next, so the arithmetic
-/// matches the previous two-pass version. Columns are disjoint in `x_out`,
-/// so they can be filled in parallel.
+/// Uses a per-column lazy 32-entry lookup table for small integer UMI counts
+/// (`1..=32`), which gives bit-identical results to `log1p(value * factor)`
+/// while eliminating redundant `log1p` calls on typical scRNA-seq count data.
 pub fn log_norm_impl(x_in: &[f64], x_out: &mut [f64], p: &[i32], ncols: usize, scale_factor: i32) {
     debug_assert_eq!(x_in.len(), x_out.len());
+    if ncols == 0 {
+        return;
+    }
     let scale = scale_factor as f64;
     let out_addr = x_out.as_mut_ptr() as usize;
-    (0..ncols).into_par_iter().for_each(|col| {
+    let run_col = |col: usize| {
         let start = p[col] as usize;
         let end = p[col + 1] as usize;
+        if start == end {
+            return;
+        }
         let src = &x_in[start..end];
         let dst = unsafe {
             std::slice::from_raw_parts_mut((out_addr as *mut f64).add(start), end - start)
         };
-        let sum: f64 = src.iter().sum();
+        let sum = sum_f64_unrolled(src);
         let factor = scale / sum;
-        for (dest, &value) in dst.iter_mut().zip(src) {
-            *dest = log1p(value * factor);
+        if src.len() >= 16 {
+            let mut lut = [0.0f64; 32];
+            let mut mask: u32 = 0;
+            for (dest, &value) in dst.iter_mut().zip(src) {
+                let iv = value as i32;
+                if (1..=32).contains(&iv) && (iv as f64) == value {
+                    let idx = (iv - 1) as usize;
+                    let bit = 1u32 << idx;
+                    if (mask & bit) == 0 {
+                        lut[idx] = log1p(value * factor);
+                        mask |= bit;
+                    }
+                    *dest = lut[idx];
+                } else {
+                    *dest = log1p(value * factor);
+                }
+            }
+        } else {
+            for (dest, &value) in dst.iter_mut().zip(src) {
+                *dest = log1p(value * factor);
+            }
         }
-    });
+    };
+
+    if x_in.len() < 16_384 || ncols < 4 {
+        for col in 0..ncols {
+            run_col(col);
+        }
+    } else {
+        (0..ncols).into_par_iter().for_each(run_col);
+    }
 }
 
 pub fn log_norm_in_place(x: &mut [f64], p: &[i32], ncols: usize, scale_factor: i32) {
@@ -1163,6 +1217,62 @@ mod tests {
         for (got, expected) in fused.iter().zip(two_pass) {
             assert!((got - expected).abs() < 1e-15);
         }
+    }
+
+    #[test]
+    fn log_norm_lut_and_parallel_match_reference_across_edge_cases() {
+        // Build 120 columns (> 16,384 nnz total to exercise parallel + LUT paths)
+        // mixing small integers 1..=32, large integers > 32, fractional floats,
+        // and empty columns.
+        let mut x_in = Vec::new();
+        let mut p = vec![0i32];
+        let mut state: u64 = 12345;
+        let next_u64 = |s: &mut u64| {
+            *s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *s >> 33
+        };
+        let ncols = 120usize;
+        for col in 0..ncols {
+            if col % 29 == 0 {
+                p.push(x_in.len() as i32);
+                continue;
+            }
+            let len = if col % 7 == 0 { 5 } else { 180 };
+            for k in 0..len {
+                let r = next_u64(&mut state);
+                let val = match (col + k) % 5 {
+                    0 | 1 | 2 => ((r % 32) + 1) as f64,      // hits 1..=32 LUT
+                    3 => ((r % 200) + 33) as f64,            // integer > 32
+                    _ => ((r % 10_000) as f64 / 997.0) + 0.1, // fractional
+                };
+                x_in.push(val);
+            }
+            p.push(x_in.len() as i32);
+        }
+        assert!(x_in.len() > 16_384);
+
+        let scale = 10_000;
+        let mut got = vec![f64::NAN; x_in.len()];
+        log_norm_impl(&x_in, &mut got, &p, ncols, scale);
+
+        let mut max_abs = 0.0f64;
+        let mut max_rel = 0.0f64;
+        for col in 0..ncols {
+            let s = p[col] as usize;
+            let e = p[col + 1] as usize;
+            let col_sum: f64 = x_in[s..e].iter().sum();
+            for idx in s..e {
+                let want = (x_in[idx] / col_sum * scale as f64).ln_1p();
+                let abs_err = (got[idx] - want).abs();
+                let rel_err = abs_err / want.abs().max(1e-8);
+                max_abs = max_abs.max(abs_err);
+                max_rel = max_rel.max(rel_err);
+            }
+        }
+        assert!(max_abs <= 1e-13, "max_abs={max_abs:.3e} exceeded 1e-13");
+        assert!(max_rel <= 1e-13, "max_rel={max_rel:.3e} exceeded 1e-13");
     }
 
     #[test]

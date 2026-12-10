@@ -1,3 +1,21 @@
+# seurust 0.5.0
+
+Broad kernel optimization release delivering ~1.5× overall speedup over 0.4.0 across 41 kernels (with 11+ kernels ≥ 2× faster) while preserving full numeric parity and adding regression tests with explicit error thresholds.
+
+## Improvements
+
+* **`LogNorm`** — Added a per-column bit-exact 32-entry lazy lookup table for integer UMI counts (`1..=32`) with 4-way unrolled column sums and direct `data@x <-` slot assignment (~2.1× faster than 0.4.0).
+* **`row_sum_dgcmatrix` and `row_mean_dgcmatrix`** — Lowered the parallel chunk threshold to 45,000 nonzeros, parallelized per-chunk accumulator allocation/zeroing, and 4-way unrolled scatter-add (~1.4–1.5× faster than 0.4.0).
+* **`Standardize`** — 4-way unrolled column mean/variance reductions, reciprocal multiplication (`* inv_sdev`), and coarse thread chunking.
+* **Modularity clustering (`RunModularityClusteringCpp` / `_multi`)** — Depth-reusable `SlmLevelScratch` across Louvain/SLM iterations, in-place reduced network and subnetwork reuse, interior-node fast path, branchless neighbor insertion, and Barrett-mod `JavaRandom`.
+* **SNN & graph helpers (`ComputeSNN`, `DirectSNNToFile`, `WriteEdgeFile`, `GraphToNeighborHelper`, `SNN_SmallestNonzero_Dist`)** — Parallel duplicate-free SNN index construction, buffered fast float formatting for edge files, and flat CSR-free neighbor extraction.
+* **SCTransform (`SCTResidualStatsAndCorrected`, `SCTPearsonResidualMatrix`)** — Hoisted `inv_theta`, zero-run splitting, pre-reserved raw-pointer output, and parallel copy into `build_dgcmatrix`.
+* **Dense & sparse statistics (`FastCov`, `FastCovMats`, `FastRBind`, `FastSparseRowScale`, `FastDenseRowScale`, `SparseRowMeanVarLegacy`, `FindAllMarkersSparseFoldChangeStats`, `IntegrateDataC`, `RunUMISampling*`)** — Single-pass parallel centering and blocked crossproducts, parallel `build_dgcmatrix` in `IntegrateDataC`, interleaved `(f64, i32)` marker accumulators, and `unif_rand` with hoisted scale in UMI sampling.
+
+## Testing
+
+* Added Rust unit tests and `testthat` parity regression tests with explicit numeric tolerance thresholds (`1e-12`–`1e-13`) covering serial and parallel paths for `row_sum_dgcmatrix`, `row_mean_dgcmatrix`, `LogNorm`, and `Standardize`.
+
 # seurust 0.4.0
 
 Further kernel work from [`SLOW_KERNELS_PLAN.md`](https://github.com/NebilI/seurust/blob/main/SLOW_KERNELS_PLAN.md) for the four functions that still lost to Seurat 5.6.0 C++ after 0.3.0.

@@ -146,3 +146,88 @@ test_that("numeric vector arguments accept integers", {
   mu <- sample.int(3, 20, replace = TRUE)
   expect_equal(seurust::SparseRowVar2(mat, mu, FALSE), seurust::SparseRowVar2(mat, as.double(mu), FALSE))
 })
+
+test_that("row_sum_dgcmatrix and row_mean_dgcmatrix match Matrix across serial and parallel sizes", {
+  set.seed(10)
+  for (cfg in list(list(r = 80L, c = 60L, d = 0.2), list(r = 3000L, c = 1000L, d = 0.08))) {
+    mat_int <- as(
+      Matrix::rsparsematrix(cfg$r, cfg$c, cfg$d, rand.x = function(n) rpois(n, 3) + 1),
+      "dgCMatrix"
+    )
+    expect_equal(
+      seurust::row_sum_dgcmatrix(mat_int@x, mat_int@i, nrow(mat_int), ncol(mat_int)),
+      as.numeric(Matrix::rowSums(mat_int)),
+      tolerance = 1e-12
+    )
+    expect_equal(
+      seurust::row_mean_dgcmatrix(mat_int@x, mat_int@i, nrow(mat_int), ncol(mat_int)),
+      as.numeric(Matrix::rowMeans(mat_int)),
+      tolerance = 1e-12
+    )
+
+    mat_frac <- as(
+      Matrix::rsparsematrix(cfg$r, cfg$c, cfg$d, rand.x = function(n) rexp(n, 1) + 0.1),
+      "dgCMatrix"
+    )
+    expect_equal(
+      seurust::row_sum_dgcmatrix(mat_frac@x, mat_frac@i, nrow(mat_frac), ncol(mat_frac)),
+      as.numeric(Matrix::rowSums(mat_frac)),
+      tolerance = 1e-12
+    )
+    expect_equal(
+      seurust::row_mean_dgcmatrix(mat_frac@x, mat_frac@i, nrow(mat_frac), ncol(mat_frac)),
+      as.numeric(Matrix::rowMeans(mat_frac)),
+      tolerance = 1e-12
+    )
+  }
+})
+
+test_that("LogNorm matches exact formula for integer, fractional, empty-col, and named matrices", {
+  set.seed(11)
+  ref_log_norm <- function(mat, scale_factor) {
+    cs <- Matrix::colSums(mat)
+    x <- mat@x
+    for (j in seq_len(ncol(mat))) {
+      s <- mat@p[j] + 1L
+      e <- mat@p[j + 1L]
+      if (s <= e) {
+        x[s:e] <- log1p(x[s:e] / cs[j] * scale_factor)
+      }
+    }
+    x
+  }
+
+  # Large enough (> 16,384 nnz) to exercise parallel + 32-entry LUT paths, with Dimnames
+  mat_int <- as(
+    Matrix::rsparsematrix(400, 300, 0.2, rand.x = function(n) rpois(n, 4) + 1),
+    "dgCMatrix"
+  )
+  rownames(mat_int) <- paste0("g", seq_len(nrow(mat_int)))
+  colnames(mat_int) <- paste0("c", seq_len(ncol(mat_int)))
+  out_int <- seurust::LogNorm(mat_int, scale_factor = 1e4, display_progress = FALSE)
+  expect_s4_class(out_int, "dgCMatrix")
+  expect_identical(dimnames(out_int), dimnames(mat_int))
+  expect_equal(out_int@x, ref_log_norm(mat_int, 1e4), tolerance = 1e-12)
+
+  # Fractional + large values + empty column
+  mat_frac <- as(
+    Matrix::rsparsematrix(200, 150, 0.2, rand.x = function(n) rexp(n, 0.2) + 0.05),
+    "dgCMatrix"
+  )
+  mat_frac[, 10] <- 0
+  mat_frac <- Matrix::drop0(mat_frac)
+  out_frac <- seurust::LogNorm(mat_frac, scale_factor = 1e4, display_progress = FALSE)
+  expect_equal(out_frac@x, ref_log_norm(mat_frac, 1e4), tolerance = 1e-12)
+})
+
+test_that("Standardize matches base scale across serial and parallel sizes", {
+  set.seed(12)
+  for (dims in list(c(50L, 15L), c(600L, 80L))) {
+    mat <- matrix(rnorm(dims[1] * dims[2]), nrow = dims[1], ncol = dims[2])
+    got <- seurust::Standardize(mat, display_progress = FALSE)
+    want <- unname(scale(mat))
+    attr(want, "scaled:center") <- NULL
+    attr(want, "scaled:scale") <- NULL
+    expect_equal(got, want, tolerance = 1e-12)
+  }
+})
