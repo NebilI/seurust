@@ -261,7 +261,10 @@ SparseRowVar <- function(mat, display_progress) {
   )
 }
 
-#' Sparse row variances given means
+#' Sparse row variances given means (deprecated)
+#'
+#' Deprecated because Seurat (>= 5.6.0) removed this native export. Use
+#' [SparseRowMeanVar()] or [SparseRowVar()] instead.
 #'
 #' @param mat A `dgCMatrix`.
 #' @param mu Numeric vector of row means.
@@ -270,6 +273,11 @@ SparseRowVar <- function(mat, display_progress) {
 #' @return Numeric vector of row variances.
 #' @export
 SparseRowVar2 <- function(mat, mu, display_progress) {
+  .Deprecated(
+    new = "SparseRowMeanVar",
+    package = "seurust",
+    msg = "'SparseRowVar2' is deprecated because Seurat (>= 5.6.0) removed this native export. Use 'SparseRowMeanVar()' or 'SparseRowVar()' instead."
+  )
   s <- CscSlots(mat = mat)
   sparse_row_var2(
     x = s$x, i = s$i, p = s$p,
@@ -490,7 +498,9 @@ ScoreHelper <- function(snn, query_pca, query_dists, corrected_nns, k_snn,
   )
 }
 
-#' Write SNN edges to a file
+#' Write SNN edges to a file (deprecated)
+#'
+#' Deprecated because Seurat (>= 5.6.0) removed this native export.
 #'
 #' @param snn Sparse SNN graph.
 #' @param filename Output path.
@@ -499,6 +509,10 @@ ScoreHelper <- function(snn, query_pca, query_dists, corrected_nns, k_snn,
 #' @return Invisibly returns `NULL`.
 #' @export
 WriteEdgeFile <- function(snn, filename, display_progress) {
+  .Deprecated(
+    package = "seurust",
+    msg = "'WriteEdgeFile' is deprecated because Seurat (>= 5.6.0) removed this native export."
+  )
   s <- CscSlots(mat = snn)
   invisible(write_edge_file(
     x = s$x, i = s$i, p = s$p,
@@ -508,7 +522,10 @@ WriteEdgeFile <- function(snn, filename, display_progress) {
   ))
 }
 
-#' Build an SNN graph and write it directly to a file
+#' Build an SNN graph and write it directly to a file (deprecated)
+#'
+#' Deprecated because Seurat (>= 5.6.0) removed this native export. Use
+#' [ComputeSNN()] instead.
 #'
 #' Computes the SNN graph as [ComputeSNN()] does and writes its lower
 #' triangle to `filename` in the same tab-separated format as
@@ -523,6 +540,11 @@ WriteEdgeFile <- function(snn, filename, display_progress) {
 #' @return The SNN graph as a `dgCMatrix`, as returned by Seurat.
 #' @export
 DirectSNNToFile <- function(nn_ranked, prune, display_progress, filename) {
+  .Deprecated(
+    new = "ComputeSNN",
+    package = "seurust",
+    msg = "'DirectSNNToFile' is deprecated because Seurat (>= 5.6.0) removed this native export. Use 'ComputeSNN()' instead."
+  )
   direct_snn_to_file(
     nn_ranked = AsDoubleMatrix(x = nn_ranked),
     prune = prune,

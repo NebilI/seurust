@@ -74,17 +74,27 @@ test_that("RowMergeMatrices accepts both sparse layouts", {
   )
 })
 
-test_that("DirectSNNToFile returns a dgCMatrix and writes the edge file", {
+test_that("DirectSNNToFile returns a dgCMatrix, writes the edge file, and warns deprecated", {
   nn <- cbind(1:60, knn_graph()$idx)
   path <- tempfile(fileext = ".txt")
-  on.exit(unlink(path))
-  snn <- seurust::DirectSNNToFile(nn, prune = 1 / 15, display_progress = FALSE, filename = path)
+  path2 <- tempfile(fileext = ".txt")
+  on.exit(unlink(c(path, path2)))
+  expect_warning(
+    snn <- seurust::DirectSNNToFile(nn, prune = 1 / 15, display_progress = FALSE, filename = path),
+    "deprecated"
+  )
   expect_s4_class(snn, "dgCMatrix")
   expect_identical(snn, seurust::ComputeSNN(nn, prune = 1 / 15))
 
   edges <- read.delim(path, header = FALSE)
   lower <- Matrix::summary(Matrix::tril(snn, k = -1))
   expect_equal(nrow(edges), nrow(lower))
+
+  expect_warning(
+    seurust::WriteEdgeFile(snn, filename = path2, display_progress = FALSE),
+    "deprecated"
+  )
+  expect_identical(readLines(path2), readLines(path))
 
   storage.mode(nn) <- "integer"
   expect_identical(seurust::ComputeSNN(nn, prune = 1 / 15), snn)
@@ -103,11 +113,11 @@ test_that("DirectSNNToFile and WriteEdgeFile match Seurat byte-for-byte", {
   f_rust <- tempfile()
   on.exit(unlink(c(f_seurat, f_rust)))
   expected <- seurat_direct(nn, 1 / 15, FALSE, f_seurat)
-  got <- seurust::DirectSNNToFile(nn, 1 / 15, FALSE, f_rust)
+  got <- suppressWarnings(seurust::DirectSNNToFile(nn, 1 / 15, FALSE, f_rust))
   expect_equal(got, expected, tolerance = 1e-12)
   expect_identical(readLines(f_rust), readLines(f_seurat))
 
-  seurust::WriteEdgeFile(expected, f_rust, FALSE)
+  suppressWarnings(seurust::WriteEdgeFile(expected, f_rust, FALSE))
   expect_identical(readLines(f_rust), readLines(f_seurat))
 })
 
@@ -144,7 +154,12 @@ test_that("numeric vector arguments accept integers", {
   set.seed(9)
   mat <- Matrix::rsparsematrix(20, 30, 0.3)
   mu <- sample.int(3, 20, replace = TRUE)
-  expect_equal(seurust::SparseRowVar2(mat, mu, FALSE), seurust::SparseRowVar2(mat, as.double(mu), FALSE))
+  expect_warning(
+    v1 <- seurust::SparseRowVar2(mat, mu, FALSE),
+    "deprecated"
+  )
+  v2 <- suppressWarnings(seurust::SparseRowVar2(mat, as.double(mu), FALSE))
+  expect_equal(v1, v2)
 })
 
 test_that("row_sum_dgcmatrix and row_mean_dgcmatrix match Matrix across serial and parallel sizes", {

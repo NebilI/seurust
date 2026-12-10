@@ -36,7 +36,9 @@ Seurat remains the user-facing analysis package. **seurust** is the native backe
 | R package | [`seurust/`](seurust/) |
 | Rust crate | [`seurust/src/rust/`](seurust/src/rust/) |
 | Offline Rust crates | [`seurust/src/rust/vendor.tar.xz`](seurust/src/rust/vendor.tar.xz) |
-| Kernel benchmark | [`scripts/bench-all-kernels.R`](scripts/bench-all-kernels.R) |
+| Kernel benchmark | [`scripts/bench-all-kernels.R`](scripts/bench-all-kernels.R), [`scripts/record-benchmarks.sh`](scripts/record-benchmarks.sh) |
+| Benchmark history | [`benchmarks/`](benchmarks/) |
+| Upstream Seurat check | [`scripts/check-seurat-upstream.sh`](scripts/check-seurat-upstream.sh) |
 | Release process | [`RELEASING.md`](RELEASING.md) |
 | Release helpers | [`scripts/prepare-release.sh`](scripts/prepare-release.sh), [`scripts/extract-release-notes.sh`](scripts/extract-release-notes.sh) |
 | Release-tag cleanup | [`scripts/prune-seurust-releases.sh`](scripts/prune-seurust-releases.sh) |
@@ -49,7 +51,7 @@ Seurat itself is installed separately (this repository does not contain Seurat's
 
 ## Performance vs Seurat (C++)
 
-Median runtime for every ported native function, Seurat's C++ kernels against seurust. **Speedup = Seurat time ÷ seurust time.** Values **above 1.0× mean seurust is faster**.
+Median runtime for every ported native function, Seurat's C++ kernels against seurust. **Speedup = Seurat time ÷ seurust time.** Values **above 1.0× mean seurust is faster**. Previous release snapshots are archived in [`benchmarks/`](benchmarks/).
 
 ### seurust 0.3.0 + unreleased #45 kernels (`f1443e1`, Seurat 5.6.0 kernels)
 
@@ -207,11 +209,12 @@ Cluster assignments, normalization digests, SNN structure, and integration outpu
 | PCA | `pca.cpp` | [`seurust/src/rust/src/pca.rs`](seurust/src/rust/src/pca.rs) | Ported |
 | SCTransform | `sctransform.cpp` | [`seurust/src/rust/src/sct.rs`](seurust/src/rust/src/sct.rs) | Ported |
 | Modularity | `ModularityOptimizer.cpp` | [`seurust/src/rust/src/modularity.rs`](seurust/src/rust/src/modularity.rs) | Ported (incl. multi-resolution) |
-| Annoy search | `annoy_nn.cpp` | — | Not ported |
+| Annoy search | `annoy_nn.cpp` | — | Not ported (on-disk Annoy C++ wrapper) |
+| On-disk PLS (6.0+) | `pls.cpp`, `pls_bridge.cpp` | — | Not ported (BPCells C++ `MatrixLoader` ABI bridge) |
 
 The modularity optimizer is a Rust port of Seurat's C++ translation of Ludo Waltman's Java [ModularityOptimizer](http://www.ludowaltman.nl/slm/). A copy of that C++ translation is kept at [`seurust/src/cpp/`](seurust/src/cpp/) for reference. The package build links the Rust static library only.
 
-Seurat 5.6.0 also added `AnnoySearchCpp` (on-disk Annoy queries). That entry point is not ported; `FindNeighbors` still uses Seurat's Annoy backend.
+Seurat 5.6.0 added `AnnoySearchCpp` (on-disk Annoy queries) and Seurat 6.0.0/6.0.1 added `cppls_cpp` and `kernelpls_cpp` (on-disk PLS over BPCells `MatrixLoader<double>` C++ external pointers). Those three entry points are intentionally not ported; `FindNeighbors` and `RunPLS` continue to use Seurat's C++ backends for them. All other Seurat 6.0.1 native kernels are covered by `seurust`.
 
 ---
 
