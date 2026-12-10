@@ -1070,10 +1070,9 @@ fn graph_to_neighbor_from_view(
     for (k, &c) in row_counts.iter().enumerate() {
         if c != n_neighbors {
             return Err(format!(
-                "GraphToNeighborHelper requires every row to have the same number of neighbors; row {} has {}, expected {}",
-                k + 1,
-                c,
-                n_neighbors
+                "Not all cells have an equal number of neighbors \
+                 (row 1 has {n_neighbors}, row {} has {c}).",
+                k + 1
             ));
         }
     }
